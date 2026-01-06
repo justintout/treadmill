@@ -229,12 +229,14 @@ export function buildPauseCommand(): Uint8Array {
 }
 
 export function buildSetSpeedCommand(speedKmph: number): Uint8Array {
-  // Speed in 1/100 km/h as uint16 little-endian
-  const speedValue = Math.round(speedKmph * 100);
+  // FTMS spec: Target Speed is UINT16 in km/h with 0.01 resolution
+  // Value = speed * 100 (e.g., 3.5 km/h = 350)
+  const value = Math.round(speedKmph * 100);
+  console.log("[BT] buildSetSpeedCommand:", { speedKmph: speedKmph.toFixed(2), value, hex: '0x' + value.toString(16).padStart(4, '0') });
   return new Uint8Array([
     ControlPointOpCode.SET_TARGET_SPEED,
-    speedValue & 0xff,
-    (speedValue >> 8) & 0xff,
+    value & 0xff,        // LSB
+    (value >> 8) & 0xff, // MSB
   ]);
 }
 

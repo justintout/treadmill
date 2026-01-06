@@ -29,6 +29,8 @@ const speedDecreaseID = "speed-decrease";
 const speedIncreaseID = "speed-increase";
 const speedDecreaseLargeID = "speed-decrease-large";
 const speedIncreaseLargeID = "speed-increase-large";
+const targetSpeedSliderID = "target-speed-slider";
+const targetSpeedGoID = "target-speed-go";
 const controlStartID = "control-start";
 const controlStopID = "control-stop";
 
@@ -97,6 +99,8 @@ const speedDecrease = findElement<HTMLButtonElement>(speedDecreaseID);
 const speedIncrease = findElement<HTMLButtonElement>(speedIncreaseID);
 const speedDecreaseLarge = findElement<HTMLButtonElement>(speedDecreaseLargeID);
 const speedIncreaseLarge = findElement<HTMLButtonElement>(speedIncreaseLargeID);
+const targetSpeedSlider = findElement<HTMLInputElement>(targetSpeedSliderID);
+const targetSpeedGo = findElement<HTMLButtonElement>(targetSpeedGoID);
 const controlStart = findElement<HTMLButtonElement>(controlStartID);
 const controlStop = findElement<HTMLButtonElement>(controlStopID);
 
@@ -702,6 +706,9 @@ function connectButtonClickListener(worker: Worker) {
         updateControlButtons();
         // Show initial target speed
         targetSpeedDisplay.textContent = treadmill.targetSpeed.toFixed(1);
+        targetSpeedSlider.value = treadmill.targetSpeed.toString();
+        // Disable all speed controls until verified after start
+        setSpeedButtonsDisabled(true);
       }
     } catch (e) {
       connectButton.disabled = false;
@@ -771,6 +778,30 @@ async function handleSpeedIncreaseLarge() {
   await treadmill.increaseSpeed(0.5);
   console.log("[UI] New target speed:", treadmill.targetSpeed);
   speedIncreaseLarge.disabled = false;
+}
+
+function handleTargetSliderInput() {
+  // Update display as slider moves
+  targetSpeedDisplay.textContent = parseFloat(targetSpeedSlider.value).toFixed(1);
+}
+
+async function handleTargetSpeedGo() {
+  console.log("[UI] Go button clicked, treadmill:", !!treadmill);
+  if (!treadmill) return;
+  const targetMph = parseFloat(targetSpeedSlider.value);
+  targetSpeedGo.disabled = true;
+  await treadmill.setTargetSpeed(targetMph);
+  console.log("[UI] Set target speed to:", targetMph);
+  targetSpeedGo.disabled = false;
+}
+
+function setSpeedButtonsDisabled(disabled: boolean) {
+  speedDecrease.disabled = disabled;
+  speedIncrease.disabled = disabled;
+  speedDecreaseLarge.disabled = disabled;
+  speedIncreaseLarge.disabled = disabled;
+  targetSpeedSlider.disabled = disabled;
+  targetSpeedGo.disabled = disabled;
 }
 
 function treadmillDataEventListener(worker: Worker) {
@@ -873,6 +904,21 @@ function idle() {
     const speed = (e as CustomEvent<number>).detail;
     targetSpeedDisplay.textContent = speed.toFixed(1);
   });
+  document.addEventListener("speedverificationchanged", (e) => {
+    const verified = (e as CustomEvent<boolean>).detail;
+    console.log("[UI] Speed verification changed:", verified);
+    setSpeedButtonsDisabled(!verified);
+  });
+  document.addEventListener("speedcommandpending", (e) => {
+    const pending = (e as CustomEvent<boolean>).detail;
+    console.log("[UI] Speed command pending:", pending);
+    // Only disable if we're verified and command is pending
+    if (treadmill?.speedVerified && pending) {
+      setSpeedButtonsDisabled(true);
+    } else if (treadmill?.speedVerified && !pending) {
+      setSpeedButtonsDisabled(false);
+    }
+  });
   connectButton.addEventListener("click", connectButtonClickListener(worker));
   disconnectButton.addEventListener("click", () => {
     treadmill?.disconnect();
@@ -887,6 +933,8 @@ function idle() {
   speedIncrease.addEventListener("click", handleSpeedIncrease);
   speedDecreaseLarge.addEventListener("click", handleSpeedDecreaseLarge);
   speedIncreaseLarge.addEventListener("click", handleSpeedIncreaseLarge);
+  targetSpeedSlider.addEventListener("input", handleTargetSliderInput);
+  targetSpeedGo.addEventListener("click", handleTargetSpeedGo);
 
   // Set up collapsible sections
   setupToggle(historyToggle, historyContent);

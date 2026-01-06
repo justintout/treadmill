@@ -65,20 +65,21 @@
           Wake the treadmill with the remote before using these controls.
         </aside>
         <div id="data-controls" class="hidden">
-          <div id="actual-speed-display">
-            <span id="data-current-speed">0</span>
-            <span class="speed-unit">mph</span>
-          </div>
-          <div id="speed-control">
+          <div id="current-speed-section">
+            <span class="speed-label">Current:</span>
             <button id="speed-decrease-large" class="speed-btn speed-btn-small">-.5</button>
             <button id="speed-decrease" class="speed-btn">-</button>
-            <div id="target-speed-display">
-              <span class="target-label">Target:</span>
-              <span id="data-target-speed">0.6</span>
-              <span class="speed-unit-small">mph</span>
-            </div>
+            <span id="data-current-speed" class="speed-display">0</span>
+            <span class="speed-unit">mph</span>
             <button id="speed-increase" class="speed-btn">+</button>
             <button id="speed-increase-large" class="speed-btn speed-btn-small">+.5</button>
+          </div>
+          <div id="target-speed-section">
+            <span class="speed-label">Target:</span>
+            <input type="range" id="target-speed-slider" min="0.6" max="4" step="0.2" value="0.6">
+            <span id="data-target-speed" class="target-value">0.6</span>
+            <span class="speed-unit-small">mph</span>
+            <button id="target-speed-go" class="go-btn">Go</button>
           </div>
           <div id="workout-control">
             <button id="control-start">Start</button>

@@ -95,12 +95,18 @@ export class Treadmill {
 
   // Target speed for pre-start adjustment and control
   private _targetSpeed: number = 0.6;
+  private _speedVerified: boolean = false;
+
   get targetSpeed(): number {
     return this._targetSpeed;
   }
   set targetSpeed(speed: number) {
-    this._targetSpeed = Math.max(0, Math.min(speed, 12)); // Clamp 0-12 mph
+    this._targetSpeed = Math.max(0.6, Math.min(speed, 12)); // Clamp 0.6-12 mph
     document.dispatchEvent(new CustomEvent("targetspeedchanged", { detail: this._targetSpeed }));
+  }
+
+  get speedVerified(): boolean {
+    return this._speedVerified;
   }
 
   // Reconnection state
@@ -204,6 +210,8 @@ export class Treadmill {
       this.reconnectTimeout = undefined;
     }
     this.wasConnected = false;
+    this._speedVerified = false;
+    this._targetSpeed = 0.6;
     this.profile?.fitnessMachine.treadmillData.stopNotifications();
     this.profile?.fitnessMachine.trainingStatus.stopNotifications();
     disconnect(this.device);
@@ -320,6 +328,12 @@ export class Treadmill {
   async start(): Promise<boolean> {
     console.log("[CP] Starting workout...");
 
+    // Reset speed verification - must verify at 0.6 before allowing adjustments
+    this._speedVerified = false;
+    this._targetSpeed = 0.6;
+    document.dispatchEvent(new CustomEvent("targetspeedchanged", { detail: this._targetSpeed }));
+    document.dispatchEvent(new CustomEvent("speedverificationchanged", { detail: false }));
+
     // Subscribe to control point indications to see responses
     const controlPoint = this.profile?.fitnessMachine.controlPoint;
     if (controlPoint && controlPoint.properties.indicate) {
@@ -351,9 +365,9 @@ export class Treadmill {
     console.log("[CP] Has control:", hasControl);
     if (!hasControl) return false;
 
-    // Some treadmills require setting a speed before starting
-    console.log("[CP] Setting initial speed to", this._targetSpeed, "mph...");
-    await this.setSpeed(this._targetSpeed);
+    // Always start at 0.6 mph
+    console.log("[CP] Setting initial speed to 0.6 mph...");
+    await this.setSpeed(0.6);
 
     // Small delay to let the treadmill process
     await new Promise(resolve => setTimeout(resolve, 500));
@@ -366,37 +380,119 @@ export class Treadmill {
 
   async stop(): Promise<boolean> {
     console.log("[CP] Stopping workout...");
+    // Reset verification - need to re-verify on next start
+    this._speedVerified = false;
+    document.dispatchEvent(new CustomEvent("speedverificationchanged", { detail: false }));
     return this.writeControlPoint(buildStopCommand());
   }
 
+  // Speed limits in mph (user's treadmill: 0.6-4 mph)
+  private readonly MIN_SPEED_MPH = 0.6;
+  private readonly MAX_SPEED_MPH = 4.0;
+  private readonly SPEED_INCREMENT_MPH = 0.1;
+
+  // Track if a speed command is in flight
+  private _speedCommandPending = false;
+  get speedCommandPending(): boolean {
+    return this._speedCommandPending;
+  }
+
   async setSpeed(speedMph: number): Promise<boolean> {
-    // Convert mph to km/h for the command
-    const speedKmph = speedMph / 0.6213712;
-    return this.writeControlPoint(buildSetSpeedCommand(speedKmph));
+    // Clamp to valid mph range
+    const clampedMph = Math.max(this.MIN_SPEED_MPH, Math.min(this.MAX_SPEED_MPH, speedMph));
+    // Round to 0.1 mph
+    const roundedMph = Math.round(clampedMph * 10) / 10;
+
+    // Convert mph to km/h for FTMS command
+    const speedKmph = roundedMph * 1.60934;
+
+    console.log("[TM] setSpeed:", {
+      requestedMph: speedMph.toFixed(2),
+      clampedMph: roundedMph.toFixed(1),
+      speedKmph: speedKmph.toFixed(2),
+    });
+
+    const command = buildSetSpeedCommand(speedKmph);
+
+    this._speedCommandPending = true;
+    document.dispatchEvent(new CustomEvent("speedcommandpending", { detail: true }));
+
+    const result = await this.writeControlPoint(command);
+
+    this._speedCommandPending = false;
+    document.dispatchEvent(new CustomEvent("speedcommandpending", { detail: false }));
+
+    return result;
   }
 
   async increaseSpeed(increment: number = 0.1): Promise<boolean> {
-    const currentSpeed = this.lastData?.speed ?? this._targetSpeed;
-    const newSpeed = currentSpeed + increment;
-    this.targetSpeed = newSpeed; // Update target
-
-    // If running, also send command to treadmill
-    if (this.status === "Manual Mode (Quick Start)") {
-      return this.setSpeed(newSpeed);
+    // Only allow speed changes after verification
+    if (!this._speedVerified) {
+      console.log("[TM] Speed not verified yet - ignoring increase");
+      return false;
     }
-    return true; // Just updated target, no command needed
+
+    // Block if another command is pending
+    if (this._speedCommandPending) {
+      console.log("[TM] Speed command pending - ignoring increase");
+      return false;
+    }
+
+    // Use CURRENT actual speed from treadmill, not target
+    const currentMph = this.lastData?.speed ?? this.MIN_SPEED_MPH;
+    const newMph = Math.min(this.MAX_SPEED_MPH, currentMph + increment);
+
+    console.log("[TM] Increasing speed:", {
+      currentMph: currentMph.toFixed(1),
+      increment: increment.toFixed(1),
+      newMph: newMph.toFixed(1),
+    });
+
+    return this.setSpeed(newMph);
   }
 
   async decreaseSpeed(decrement: number = 0.1): Promise<boolean> {
-    const currentSpeed = this.lastData?.speed ?? this._targetSpeed;
-    const newSpeed = Math.max(0.6, currentSpeed - decrement); // Min 0.6 mph
-    this.targetSpeed = newSpeed; // Update target
-
-    // If running, also send command to treadmill
-    if (this.status === "Manual Mode (Quick Start)") {
-      return this.setSpeed(newSpeed);
+    // Only allow speed changes after verification
+    if (!this._speedVerified) {
+      console.log("[TM] Speed not verified yet - ignoring decrease");
+      return false;
     }
-    return true; // Just updated target, no command needed
+
+    // Block if another command is pending
+    if (this._speedCommandPending) {
+      console.log("[TM] Speed command pending - ignoring decrease");
+      return false;
+    }
+
+    // Use CURRENT actual speed from treadmill, not target
+    const currentMph = this.lastData?.speed ?? this.MIN_SPEED_MPH;
+    const newMph = Math.max(this.MIN_SPEED_MPH, currentMph - decrement);
+
+    console.log("[TM] Decreasing speed:", {
+      currentMph: currentMph.toFixed(1),
+      decrement: decrement.toFixed(1),
+      newMph: newMph.toFixed(1),
+    });
+
+    return this.setSpeed(newMph);
+  }
+
+  // Set target speed directly (for slider control)
+  async setTargetSpeed(speedMph: number): Promise<boolean> {
+    if (this._speedCommandPending) {
+      console.log("[TM] Speed command pending - ignoring setTargetSpeed");
+      return false;
+    }
+
+    const clampedMph = Math.max(this.MIN_SPEED_MPH, Math.min(this.MAX_SPEED_MPH, speedMph));
+    console.log("[TM] Setting target speed directly:", {
+      requestedMph: speedMph.toFixed(1),
+      clampedMph: clampedMph.toFixed(1),
+    });
+
+    // Update target speed display
+    this.targetSpeed = clampedMph;
+    return this.setSpeed(clampedMph);
   }
 
   async readTrainingStatus() {
@@ -407,16 +503,38 @@ export class Treadmill {
     return toTrainingStatus(parseTrainingStatusNotification(v));
   }
 
+  private _logCounter = 0;
+
   onTreadmillDataNotification(_e: Event) {
     const e = _e as unknown as BluetoothRemoteGATTNotificationEvent;
-    if (this.status === "Idle") {
-      // machine sends constant treadmill notifications. ignore these until we're
-      // out of idle state.
+    const data = toTreadmillData(parseTreadmillNotification(e.target.value));
+
+    // Log occasionally
+    this._logCounter++;
+    if (this._logCounter % 5 === 0) {
+      console.log("[TM] Data:", {
+        speedMph: data.speed.toFixed(1),
+        status: this.status,
+        verified: this._speedVerified,
+      });
+    }
+
+    // Filter out idle data only if both status is Idle AND speed is 0
+    // This ensures we show data when treadmill is running even if status tracking fails
+    if (this.status === "Idle" && data.speed === 0) {
       return;
     }
-    const data = toTreadmillData(parseTreadmillNotification(e.target.value));
-    if (this.status === "Manual Mode (Quick Start)") {
+
+    if (this.status === "Manual Mode (Quick Start)" || data.speed > 0) {
       this.lastData = data;
+
+      // Verify speed once we see treadmill running at approximately our target (0.6 mph)
+      // Allow some tolerance since treadmill may report slightly different values
+      if (!this._speedVerified && data.speed > 0 && data.speed <= 1.0) {
+        console.log("[TM] Speed verified at", data.speed, "mph - enabling speed controls");
+        this._speedVerified = true;
+        document.dispatchEvent(new CustomEvent("speedverificationchanged", { detail: true }));
+      }
     }
     document.dispatchEvent(new CustomEvent("treadmilldata", { detail: data }));
   }
@@ -424,9 +542,10 @@ export class Treadmill {
   async onTrainingStatusNotification(_e: Event) {
     const e = _e as unknown as BluetoothRemoteGATTNotificationEvent;
     try {
-      const data = toTrainingStatus(
-        parseTrainingStatusNotification(e.target.value)
-      );
+      const parsed = parseTrainingStatusNotification(e.target.value);
+      console.log("[TM] Training status notification:", parsed.stringFromStatus, "raw:", parsed.status);
+
+      const data = toTrainingStatus(parsed);
       this.status = data;
       if (data.stringFromStatus === "Pre-Workout") {
         this.sessionStarted = data.timestamp;
@@ -468,7 +587,13 @@ export class Treadmill {
 }
 
 function kmphToMph(kmph: number) {
-  return Math.round(kmph * 0.6213712 * 10) / 10;
+  const mph = kmph * 0.6213712;
+  const rounded = Math.round(mph * 10) / 10;
+  // Log only when there's meaningful speed to track conversion accuracy
+  if (kmph > 0 && Math.random() < 0.1) {
+    console.log("[TM] Speed conversion:", { rawKmph: kmph.toFixed(2), exactMph: mph.toFixed(3), roundedMph: rounded });
+  }
+  return rounded;
 }
 
 function metersToMiles(meters: number) {
@@ -498,9 +623,17 @@ function toTrainingStatus(d: TrainingStatusNotificationData): TrainingStatus {
       stringFromStatus: d.stringFromStatus,
     };
   }
-  throw new Error(
-    `cannot convert unsupported training status: ${d.stringFromStatus}`
-  );
+  // Map unsupported statuses to closest supported status
+  // Status codes 0x02-0x0c indicate the treadmill is active/running
+  // Treat these as "Manual Mode (Quick Start)" so data gets processed
+  console.warn(`[TM] Unsupported training status: ${d.stringFromStatus} (0x${d.status.toString(16)}), mapping to active state`);
+  const mappedStatus: SupportedTrainingStatus =
+    d.status >= 0x02 && d.status <= 0x0c ? "Manual Mode (Quick Start)" : "Idle";
+  return {
+    timestamp: Date.now(),
+    status: d.status,
+    stringFromStatus: mappedStatus,
+  };
 }
 
 async function averageSpeed(start: number, end: number) {
