@@ -179,10 +179,11 @@ export class AppController {
     }
     this.patch({ logs });
 
-    // Forward diagnostic stream to local dev log collector when running on localhost
+    // Forward diagnostic stream to local dev log collector when explicitly enabled via ?debuglog
     if (
       typeof window !== "undefined" &&
-      (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
+      (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") &&
+      window.location.search.includes("debuglog")
     ) {
       fetch("http://127.0.0.1:4174/log", {
         method: "POST",
