@@ -1145,6 +1145,51 @@ body {
   background: var(--accent-soft);
 }
 
+.pwa-metric-span2 {
+  grid-column: span 2;
+}
+
+.pwa-tenk-card.reached {
+  border-color: var(--ok);
+}
+
+.pwa-tenk-card.reached .pwa-progress-fill {
+  background: var(--ok);
+}
+
+.pwa-tenk-numbers {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  margin-bottom: 0.55rem;
+}
+
+.pwa-tenk-val {
+  font-size: 2rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.pwa-tenk-track {
+  height: 10px;
+  margin-bottom: 0.7rem;
+}
+
+.pwa-tenk-meta {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.75rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.pwa-tenk-meta strong {
+  color: var(--text);
+}
+
 .pwa-metric-label {
   display: block;
   font-size: 0.74rem;

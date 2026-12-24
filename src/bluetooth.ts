@@ -34,6 +34,7 @@ import {
   parseControlPointResponse,
   parseFitnessMachineFeature,
   parseFitnessMachineStatus,
+  parseFitshowVendorFrame,
   parseSupportedSpeedRange,
   parseTrainingStatusNotification,
   parseTreadmillNotification,
@@ -126,6 +127,7 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
   private lastLoggedSpeed = -1;
   private dataPacketCount = 0;
   private lastVendorHex = "";
+  private latestSteps = 0;
 
   constructor(device: BluetoothDevice, callbacks: TransportCallbacks) {
     this.device = device;
@@ -550,6 +552,7 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
         elapsedTime: parsed.elapsedTime,
         formattedTime: formatClock(parsed.elapsedTime),
         kcal: parsed.totalEnergy,
+        steps: this.latestSteps || undefined,
         heartRate: parsed.heartRate || undefined,
         inclination: parsed.inclination || undefined,
       };
@@ -647,10 +650,29 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
     const view = target.value;
     if (!view) return;
     const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    const frame = parseFitshowVendorFrame(bytes);
+
+    if (frame?.kind === "running") {
+      if (frame.steps !== this.latestSteps) {
+        this.latestSteps = frame.steps;
+        this.callbacks.onSteps(frame.steps);
+      }
+    } else if (frame?.kind === "idle") {
+      this.latestSteps = 0;
+    }
+
     const hex = formatHex(bytes);
     if (hex === this.lastVendorHex) return;
     this.lastVendorHex = hex;
-    this.log("rx", "0xFFF1", `Vendor frame (${bytes.length}B)`, hex);
+    const note =
+      frame?.kind === "running"
+        ? `Running speed=${(frame.speedTenthsMph / 10).toFixed(1)}mph t=${frame.elapsedSeconds}s steps=${frame.steps}`
+        : frame?.kind === "stopping"
+          ? `Stopping speed=${(frame.speedTenthsMph / 10).toFixed(1)}mph`
+          : frame?.kind === "speedAck"
+            ? `Speed ack ${(frame.speedTenthsMph / 10).toFixed(1)}mph`
+            : `Vendor frame (${bytes.length}B)`;
+    this.log("rx", "0xFFF1", note, hex);
   }
 
   private clearPendingControlWaiter() {

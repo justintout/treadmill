@@ -21,6 +21,7 @@ export type TreadmillData = {
   elapsedTime: number; // seconds
   formattedTime: string;
   kcal: number;
+  steps?: number;
   heartRate?: number;
   inclination?: number;
 };
@@ -41,6 +42,7 @@ export type Session = {
   averageSpeed: number; // km/h
   maxSpeed?: number; // km/h
   energyExpended: number; // kcal
+  steps?: number;
   caloriesSource?: "calculated" | "device";
   source?: "ble" | "sim";
   partial?: boolean;
@@ -69,6 +71,7 @@ export type DiagnosticLogEntry = {
 
 export type TransportCallbacks = {
   onData: (data: TreadmillData) => void;
+  onSteps: (steps: number) => void;
   onTrainingStatus: (status: TrainingStatus) => void;
   onMachineStatus: (status: FitnessMachineStatusEvent) => void;
   onControlResponse: (response: ControlPointResponse) => void;

@@ -232,10 +232,14 @@ export class AppView {
                   <div class="pwa-metric-val" id="pwa-m-time">0:00:00</div>
                 </div>
                 <div class="pwa-metric-card">
+                  <span class="pwa-metric-label">Steps <span id="pwa-m-cadence" class="pwa-muted"></span></span>
+                  <div class="pwa-metric-val" id="pwa-m-steps">0</div>
+                </div>
+                <div class="pwa-metric-card">
                   <span class="pwa-metric-label">Pace</span>
                   <div class="pwa-metric-val pwa-metric-sm" id="pwa-m-pace">--:--</div>
                 </div>
-                <div class="pwa-metric-card">
+                <div class="pwa-metric-card pwa-metric-span2">
                   <span class="pwa-metric-label">Calories</span>
                   <div class="pwa-metric-val">
                     <span id="pwa-m-kcal">0</span>
@@ -351,6 +355,25 @@ export class AppView {
               <div class="pwa-metric-card">
                 <span class="pwa-metric-label">Sessions</span>
                 <div class="pwa-metric-val" id="pwa-ins-count">0</div>
+              </div>
+            </div>
+
+            <div class="pwa-card pwa-tenk-card" id="pwa-tenk-card">
+              <div class="pwa-card-head">
+                <span>Daily 10K Steps</span>
+                <strong id="pwa-tenk-pct">0%</strong>
+              </div>
+              <div class="pwa-tenk-numbers">
+                <span class="pwa-tenk-val" id="pwa-tenk-today">0</span>
+                <span class="pwa-muted">/ 10,000 steps today</span>
+              </div>
+              <div class="pwa-progress-track pwa-tenk-track">
+                <div class="pwa-progress-fill" id="pwa-tenk-bar"></div>
+              </div>
+              <div class="pwa-tenk-meta">
+                <span>Best day: <strong id="pwa-tenk-best">0</strong></span>
+                <span>10K days: <strong id="pwa-tenk-days">0</strong></span>
+                <span>Lifetime: <strong id="pwa-tenk-total">0</strong></span>
               </div>
             </div>
 
@@ -800,6 +823,9 @@ export class AppView {
     this.q("#pwa-m-dist").textContent = formatDistance(state.live.distanceKm, unit);
     this.q("#pwa-m-dist-unit").textContent = dUnit;
     this.q("#pwa-m-time").textContent = state.live.formattedTime;
+    this.q("#pwa-m-steps").textContent = state.live.steps.toLocaleString();
+    this.q("#pwa-m-cadence").textContent =
+      state.live.cadenceSpm > 0 ? `· ${state.live.cadenceSpm} spm` : "";
     this.q("#pwa-m-pace").textContent = formatPace(state.live.speedKmph, unit);
     this.q("#pwa-m-kcal").textContent = String(state.live.kcal);
 
@@ -848,7 +874,7 @@ export class AppView {
     this.renderPrograms(state);
 
     // History & Insights
-    const sessionsSig = `${unit}:${state.summaryPeriod}:${isDark}:${state.sessions
+    const sessionsSig = `${unit}:${state.summaryPeriod}:${isDark}:${state.live.steps}:${state.sessions
       .map((s) => s.id)
       .join(",")}`;
     if (sessionsSig !== this.lastSessionsSig || themeChanged) {
@@ -980,7 +1006,7 @@ export class AppView {
         <div class="pwa-session-stats">
           <div><strong>${formatDistance(session.distance, unit)}</strong> <span>${dUnit}</span></div>
           <div><strong>${formatDuration(session.duration)}</strong> <span>time</span></div>
-          <div><strong>${formatSpeed(session.averageSpeed, unit)}</strong> <span>${sUnit}</span></div>
+          <div><strong>${(session.steps ?? 0).toLocaleString()}</strong> <span>steps</span></div>
           <div><strong>${session.energyExpended}</strong> <span>kcal</span></div>
         </div>
       `;
@@ -1016,6 +1042,10 @@ export class AppView {
             session.maxSpeed ?? session.averageSpeed,
             unit
           )} <small>${sUnit}</small></div>
+        </div>
+        <div>
+          <span class="pwa-metric-label">Steps</span>
+          <div class="pwa-metric-val">${(session.steps ?? 0).toLocaleString()}</div>
         </div>
         <div>
           <span class="pwa-metric-label">Calories</span>
@@ -1058,13 +1088,28 @@ export class AppView {
     this.q("#pwa-ins-time").textContent = formatDuration(state.summary.lifetime.durationSec);
     this.q("#pwa-ins-count").textContent = String(state.summary.lifetime.sessions);
 
+    // 10K Daily Steps card (includes live session steps in progress)
+    const todayTotal = state.summary.lifetime.todaySteps + state.live.steps;
+    const bestDay = Math.max(state.summary.lifetime.bestDaySteps, todayTotal);
+    const totalSteps = state.summary.lifetime.steps + state.live.steps;
+    const pct = Math.min(100, Math.round((todayTotal / 10000) * 100));
+    this.q("#pwa-tenk-today").textContent = todayTotal.toLocaleString();
+    this.q("#pwa-tenk-pct").textContent = `${pct}%`;
+    this.q("#pwa-tenk-bar").style.width = `${pct}%`;
+    this.q("#pwa-tenk-card").classList.toggle("reached", todayTotal >= 10000);
+    this.q("#pwa-tenk-best").textContent = bestDay.toLocaleString();
+    this.q("#pwa-tenk-days").textContent = String(state.summary.lifetime.tenKStepDays);
+    this.q("#pwa-tenk-total").textContent = totalSteps.toLocaleString();
+
     this.q("#pwa-period-weekly").classList.toggle("active", state.summaryPeriod === "weekly");
     this.q("#pwa-period-monthly").classList.toggle("active", state.summaryPeriod === "monthly");
 
     const milestones = computeMilestones(
       state.sessions,
       state.summary.lifetime.currentStreakDays,
-      unit
+      unit,
+      bestDay,
+      totalSteps
     );
     this.q("#pwa-milestones-grid").innerHTML = milestones
       .map(

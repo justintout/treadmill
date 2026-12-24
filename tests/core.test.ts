@@ -14,6 +14,7 @@ import {
   parseControlPointResponse,
   parseFitnessMachineFeature,
   parseFitnessMachineStatus,
+  parseFitshowVendorFrame,
   parseHexInput,
   parseSupportedSpeedRange,
   parseTrainingStatusNotification,
@@ -103,6 +104,30 @@ describe("FTMS binary protocol", () => {
 
     assert.deepEqual(Array.from(parseHexInput("02, 0x32 01")), [0x02, 0x32, 0x01]);
   });
+
+  it("parses FITSHOW 0xFFF1 vendor running frames and extracts footstrike step count", () => {
+    // Captured directly from FS-D45BE9: speed 1.1 mph (0x0b), time 49s (0x31), steps 18 (0x12)
+    const running = new Uint8Array([
+      0x02, 0x51, 0x03, 0x0b, 0x00, 0x31, 0x00, 0x0a, 0x00, 0x0b, 0x00, 0x12,
+      0x00, 0x00, 0x00, 0x7b, 0x03,
+    ]);
+    const parsed = parseFitshowVendorFrame(running);
+    assert.deepEqual(parsed, {
+      kind: "running",
+      speedTenthsMph: 11,
+      elapsedSeconds: 49,
+      steps: 18,
+    });
+
+    // Bad checksum must be rejected
+    const bad = new Uint8Array(running);
+    bad[15] ^= 0xff;
+    assert.equal(parseFitshowVendorFrame(bad), null);
+
+    // Idle frame
+    const idle = new Uint8Array([0x02, 0x51, 0x00, 0x51, 0x03]);
+    assert.deepEqual(parseFitshowVendorFrame(idle), { kind: "idle" });
+  });
 });
 
 describe("Units, incremental calories, and calendar summaries", () => {
@@ -126,9 +151,9 @@ describe("Units, incremental calories, and calendar summaries", () => {
     assert.ok(res.kcal >= afterFast);
   });
 
-  it("buckets sessions by calendar week and computes streaks", () => {
+  it("buckets sessions by calendar week and computes streaks and daily step totals", () => {
     const now = new Date(2026, 11, 24, 12, 0, 0); // Thu Dec 24, 2026
-    const mk = (daysAgo: number, distKm: number): Session => {
+    const mk = (daysAgo: number, distKm: number, steps: number): Session => {
       const t = new Date(2026, 11, 24 - daysAgo, 9, 0, 0).getTime();
       return {
         started: t,
@@ -137,17 +162,22 @@ describe("Units, incremental calories, and calendar summaries", () => {
         distance: distKm,
         averageSpeed: 3.0,
         energyExpended: 100,
+        steps,
       };
     };
 
-    const sessions = [mk(0, 2.0), mk(1, 1.5), mk(2, 1.0), mk(10, 3.0)];
+    const sessions = [mk(0, 2.0, 4200), mk(0, 2.5, 6100), mk(1, 1.5, 2500), mk(2, 1.0, 1500), mk(10, 3.0, 4000)];
     assert.equal(computeCurrentStreakDays(sessions, now), 3);
 
     const report = computeSummaryReport(sessions, "weekly", now);
     assert.equal(report.buckets.length, 8);
-    // Dec 24 (Thu), Dec 23 (Wed), Dec 22 (Tue) all fall in the Monday-start current week
-    assert.equal(report.current.sessions, 3);
-    assert.ok(Math.abs(report.current.distanceKm - 4.5) < 1e-6);
+    // Dec 24 (Thu, x2), Dec 23 (Wed), Dec 22 (Tue) all fall in the Monday-start current week
+    assert.equal(report.current.sessions, 4);
+    assert.ok(Math.abs(report.current.distanceKm - 7.0) < 1e-6);
+    assert.equal(report.lifetime.todaySteps, 10300);
+    assert.equal(report.lifetime.bestDaySteps, 10300);
+    assert.equal(report.lifetime.tenKStepDays, 1);
+    assert.equal(report.lifetime.steps, 18300);
   });
 
   it("evaluates workout program segments cleanly", () => {

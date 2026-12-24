@@ -165,6 +165,7 @@ export class BaseView {
               <div>Pace: <strong id="base-pace">--:--</strong></div>
               <div>Total distance: <strong id="base-distance">0.00</strong> <span class="base-dist-unit">mi</span></div>
               <div>Elapsed time: <strong id="base-time">0:00:00</strong></div>
+              <div>Steps: <strong id="base-steps">0</strong> <span id="base-cadence" class="base-muted"></span></div>
               <div>Expended energy: <strong id="base-kcal">0</strong> kcal <span id="base-kcal-src" class="base-muted"></span></div>
             </div>
 
@@ -262,6 +263,8 @@ export class BaseView {
               <div>Current period sessions: <strong id="base-sum-sessions">0</strong></div>
               <div>Current period distance: <strong id="base-sum-dist">0.00</strong> <span class="base-dist-unit">mi</span></div>
               <div>Current period time: <strong id="base-sum-time">0:00</strong></div>
+              <div>Current period steps: <strong id="base-sum-steps">0</strong></div>
+              <div>Today's 10k goal: <strong id="base-sum-today-steps">0</strong> / 10,000</div>
               <div>Streak: <strong id="base-sum-streak">0</strong> days</div>
             </div>
             <div class="chart-container" id="base-summary-chart"></div>
@@ -546,6 +549,9 @@ export class BaseView {
     this.q("#base-pace").textContent = formatPace(state.live.speedKmph, unit);
     this.q("#base-distance").textContent = formatDistance(state.live.distanceKm, unit);
     this.q("#base-time").textContent = state.live.formattedTime;
+    this.q("#base-steps").textContent = state.live.steps.toLocaleString();
+    this.q("#base-cadence").textContent =
+      state.live.cadenceSpm > 0 ? `(${state.live.cadenceSpm} spm)` : "";
     this.q("#base-kcal").textContent = String(state.live.kcal);
     this.q("#base-kcal-src").textContent =
       state.live.caloriesSource === "calculated" ? "(weight MET)" : "(device est.)";
@@ -667,6 +673,10 @@ export class BaseView {
       unit
     );
     this.q("#base-sum-time").textContent = formatDuration(state.summary.current.durationSec);
+    this.q("#base-sum-steps").textContent = state.summary.current.steps.toLocaleString();
+    this.q("#base-sum-today-steps").textContent = (
+      state.summary.lifetime.todaySteps + state.live.steps
+    ).toLocaleString();
     this.q("#base-sum-streak").textContent = String(state.summary.lifetime.currentStreakDays);
     if (!this.q("#base-summary-body").classList.contains("hidden")) {
       this.drawSummaryChart(state);
@@ -789,7 +799,9 @@ export class BaseView {
           unit
         )} ${distanceUnitLabel(unit)} · ${formatSpeed(session.averageSpeed, unit)} ${speedUnitLabel(
           unit
-        )} avg · ${session.energyExpended} kcal</div>
+        )} avg${session.steps ? ` · ${session.steps.toLocaleString()} steps` : ""} · ${
+          session.energyExpended
+        } kcal</div>
       `;
 
       item.appendChild(checkbox);
@@ -819,6 +831,7 @@ export class BaseView {
       <div class="detail-row"><span>Distance</span><span>${formatDistance(session.distance, unit)} ${dUnit}</span></div>
       <div class="detail-row"><span>Average Speed</span><span>${formatSpeed(session.averageSpeed, unit)} ${sUnit}</span></div>
       <div class="detail-row"><span>Peak Speed</span><span>${formatSpeed(session.maxSpeed ?? session.averageSpeed, unit)} ${sUnit}</span></div>
+      <div class="detail-row"><span>Steps (Footstrikes)</span><span>${(session.steps ?? 0).toLocaleString()}</span></div>
       <div class="detail-row"><span>Calories</span><span>${session.energyExpended} kcal</span></div>
       <div class="detail-row"><span>Source</span><span>${session.source === "sim" ? "Simulator" : "BLE"}</span></div>
     `;

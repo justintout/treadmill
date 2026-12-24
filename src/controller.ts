@@ -52,6 +52,8 @@ export type LiveTelemetry = {
   formattedTime: string;
   kcal: number;
   caloriesSource: "calculated" | "device";
+  steps: number;
+  cadenceSpm: number;
   status: SupportedTrainingStatus;
   heartRate?: number;
 };
@@ -94,6 +96,8 @@ function emptyLive(): LiveTelemetry {
     formattedTime: "0:00:00",
     kcal: 0,
     caloriesSource: "device",
+    steps: 0,
+    cadenceSpm: 0,
     status: "Idle",
   };
 }
@@ -112,6 +116,7 @@ export class AppController {
   private sessionSpeedSum = 0;
   private sessionSpeedSamples = 0;
   private sessionMaxSpeed = 0;
+  private sessionSteps = 0;
   private lastData: TreadmillData | null = null;
   private lastCaloriesSource: "calculated" | "device" = "device";
   private sessionFinalized = false;
@@ -256,6 +261,7 @@ export class AppController {
   private buildTransportCallbacks(): TransportCallbacks {
     return {
       onData: (data) => this.handleTreadmillData(data),
+      onSteps: (steps) => this.handleSteps(steps),
       onTrainingStatus: (status) => this.handleTrainingStatus(status),
       onMachineStatus: (evt) => this.handleMachineStatus(evt),
       onControlResponse: (resp) => this.patch({ lastControlResponse: resp }),
@@ -548,6 +554,7 @@ export class AppController {
     this.sessionSpeedSum = 0;
     this.sessionSpeedSamples = 0;
     this.sessionMaxSpeed = 0;
+    this.sessionSteps = 0;
     this.lastData = null;
     this.sessionFinalized = false;
     this.calories.reset();
@@ -620,6 +627,21 @@ export class AppController {
     }
   }
 
+  private handleSteps(steps: number) {
+    if (steps > this.sessionSteps) {
+      this.sessionSteps = steps;
+    }
+    const elapsed = this.state.live.elapsedSeconds;
+    const cadenceSpm = elapsed >= 5 ? Math.round((this.sessionSteps / elapsed) * 60) : 0;
+    this.patch({
+      live: {
+        ...this.state.live,
+        steps: this.sessionSteps,
+        cadenceSpm,
+      },
+    });
+  }
+
   private handleTreadmillData(data: TreadmillData) {
     // Ignore pure-idle zero frames
     if (this.state.live.status === "Idle" && data.speed === 0 && data.elapsedTime === 0) {
@@ -635,6 +657,9 @@ export class AppController {
     }
 
     this.lastData = data;
+    if (data.steps && data.steps > this.sessionSteps) {
+      this.sessionSteps = data.steps;
+    }
     if (data.speed > 0) {
       this.sessionSpeedSum += data.speed;
       this.sessionSpeedSamples += 1;
@@ -671,6 +696,9 @@ export class AppController {
       this.alerts.goalReached("duration");
     }
 
+    const cadenceSpm =
+      data.elapsedTime >= 5 ? Math.round((this.sessionSteps / data.elapsedTime) * 60) : 0;
+
     this.patch({
       live: {
         speedKmph: data.speed,
@@ -681,6 +709,8 @@ export class AppController {
         formattedTime: formatClock(data.elapsedTime),
         kcal: cal.kcal,
         caloriesSource: cal.source,
+        steps: this.sessionSteps,
+        cadenceSpm,
         status:
           this.state.live.status === "Idle" && data.speed > 0
             ? "Manual Mode (Quick Start)"
@@ -741,6 +771,7 @@ export class AppController {
       averageSpeed: Math.round(avgSpeed * 100) / 100,
       maxSpeed: Math.round(this.sessionMaxSpeed * 100) / 100,
       energyExpended: Math.round(kcal),
+      steps: this.sessionSteps > 0 ? this.sessionSteps : undefined,
       caloriesSource: this.lastCaloriesSource,
       source: this.transport?.isSimulated ? "sim" : "ble",
       partial,
@@ -805,6 +836,7 @@ export class AppController {
       "average_speed_kmph",
       "max_speed_kmph",
       "energy_kcal",
+      "steps",
       "source",
       "partial",
     ];
@@ -817,6 +849,7 @@ export class AppController {
       s.averageSpeed.toFixed(2),
       (s.maxSpeed ?? s.averageSpeed).toFixed(2),
       s.energyExpended,
+      s.steps ?? 0,
       s.source ?? "ble",
       s.partial ? "true" : "false",
     ]);
@@ -870,6 +903,7 @@ export class AppController {
         averageSpeed: Number.isFinite(averageSpeed) ? averageSpeed : 0,
         maxSpeed: Number.isFinite(Number(obj.maxSpeed)) ? Number(obj.maxSpeed) : undefined,
         energyExpended: Number.isFinite(energyExpended) ? energyExpended : 0,
+        steps: Number.isFinite(Number(obj.steps)) && Number(obj.steps) > 0 ? Number(obj.steps) : undefined,
         source: obj.source === "sim" ? "sim" : "ble",
         partial: Boolean(obj.partial),
       });
@@ -914,6 +948,7 @@ export class AppController {
       const ended = started + duration * 1000;
       const distance = Math.round(((tpl.avgKmph * duration) / 3600) * 1000) / 1000;
       const kcal = Math.round(distance * 62);
+      const sessionSteps = Math.round(distance * 1380);
 
       sessionsToAdd.push({
         started,
@@ -923,6 +958,7 @@ export class AppController {
         averageSpeed: tpl.avgKmph,
         maxSpeed: tpl.peakKmph,
         energyExpended: kcal,
+        steps: sessionSteps,
         caloriesSource: "calculated",
         source: "sim",
       });

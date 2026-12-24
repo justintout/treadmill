@@ -87,6 +87,7 @@ export type SummaryBucket = {
   distanceKm: number;
   durationSec: number;
   kcal: number;
+  steps: number;
 };
 
 export type SummaryReport = {
@@ -97,6 +98,10 @@ export type SummaryReport = {
     distanceKm: number;
     durationSec: number;
     kcal: number;
+    steps: number;
+    todaySteps: number;
+    bestDaySteps: number;
+    tenKStepDays: number;
     currentStreakDays: number;
   };
 };
@@ -170,6 +175,7 @@ export function computeSummaryReport(
         distanceKm: 0,
         durationSec: 0,
         kcal: 0,
+        steps: 0,
       });
     }
   } else {
@@ -188,6 +194,7 @@ export function computeSummaryReport(
         distanceKm: 0,
         durationSec: 0,
         kcal: 0,
+        steps: 0,
       });
     }
   }
@@ -195,11 +202,18 @@ export function computeSummaryReport(
   let totalDistanceKm = 0;
   let totalDurationSec = 0;
   let totalKcal = 0;
+  let totalSteps = 0;
+  const stepsByDay = new Map<string, number>();
 
   for (const s of sessions) {
+    const sessionSteps = s.steps ?? 0;
     totalDistanceKm += s.distance;
     totalDurationSec += s.duration;
     totalKcal += s.energyExpended;
+    totalSteps += sessionSteps;
+
+    const dk = dayKey(s.started);
+    stepsByDay.set(dk, (stepsByDay.get(dk) ?? 0) + sessionSteps);
 
     for (const bucket of buckets) {
       if (s.started >= bucket.startMs && s.started < bucket.endMs) {
@@ -207,9 +221,19 @@ export function computeSummaryReport(
         bucket.distanceKm += s.distance;
         bucket.durationSec += s.duration;
         bucket.kcal += s.energyExpended;
+        bucket.steps += sessionSteps;
         break;
       }
     }
+  }
+
+  const todayKey = dayKey(now.getTime());
+  const todaySteps = stepsByDay.get(todayKey) ?? 0;
+  let bestDaySteps = 0;
+  let tenKStepDays = 0;
+  for (const count of stepsByDay.values()) {
+    if (count > bestDaySteps) bestDaySteps = count;
+    if (count >= 10000) tenKStepDays++;
   }
 
   return {
@@ -220,6 +244,10 @@ export function computeSummaryReport(
       distanceKm: totalDistanceKm,
       durationSec: totalDurationSec,
       kcal: totalKcal,
+      steps: totalSteps,
+      todaySteps,
+      bestDaySteps,
+      tenKStepDays,
       currentStreakDays: computeCurrentStreakDays(sessions, now),
     },
   };

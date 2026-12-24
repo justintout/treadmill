@@ -55,6 +55,7 @@ export class SimulatedTreadmillTransport implements TreadmillTransport {
   private elapsedSeconds = 0;
   private distanceMeters = 0;
   private deviceKcal = 0;
+  private simSteps = 0;
   private tickTimer?: ReturnType<typeof setInterval>;
   private preWorkoutTimer?: ReturnType<typeof setTimeout>;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
@@ -267,8 +268,13 @@ export class SimulatedTreadmillTransport implements TreadmillTransport {
 
         this.elapsedSeconds += dtSeconds;
         this.distanceMeters += (this._currentSpeedKmph / 3.6) * dtSeconds;
-        // Naive device kcal estimate (~55 kcal/km)
+        // Naive device kcal estimate (~55 kcal/km) & realistic walking stride (~1.38 steps/meter)
         this.deviceKcal = (this.distanceMeters / 1000) * 55;
+        const nextSteps = Math.floor(this.distanceMeters * 1.38);
+        if (nextSteps !== this.simSteps) {
+          this.simSteps = nextSteps;
+          this.callbacks.onSteps(this.simSteps);
+        }
 
         const packet = buildTreadmillDataPacket({
           instantaneousSpeedKmph: reportedSpeed,
@@ -284,6 +290,7 @@ export class SimulatedTreadmillTransport implements TreadmillTransport {
           elapsedTime: parsed.elapsedTime,
           formattedTime: formatClock(parsed.elapsedTime),
           kcal: parsed.totalEnergy,
+          steps: this.simSteps,
         };
         this.callbacks.onData(data);
       } else if (this._currentSpeedKmph > 0) {
@@ -303,6 +310,7 @@ export class SimulatedTreadmillTransport implements TreadmillTransport {
       this.elapsedSeconds = 0;
       this.distanceMeters = 0;
       this.deviceKcal = 0;
+      this.simSteps = 0;
       this._currentSpeedKmph = 0;
       if (this._targetSpeedKmph < SIM_SPEED_RANGE.minKmph) {
         this._targetSpeedKmph = 2.4;

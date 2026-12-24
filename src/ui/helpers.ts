@@ -193,7 +193,13 @@ export type Milestone = {
   unlocked: boolean;
 };
 
-export function computeMilestones(sessions: Session[], streakDays: number, unit: UnitSystem): Milestone[] {
+export function computeMilestones(
+  sessions: Session[],
+  streakDays: number,
+  unit: UnitSystem,
+  bestDaySteps = 0,
+  totalSteps = 0
+): Milestone[] {
   const totalKm = sessions.reduce((acc, s) => acc + s.distance, 0);
   const totalMin = sessions.reduce((acc, s) => acc + s.duration, 0) / 60;
   const distDisplay = kmToDisplayDistance(totalKm, unit);
@@ -207,6 +213,12 @@ export function computeMilestones(sessions: Session[], streakDays: number, unit:
       unlocked: sessions.length >= 1,
     },
     {
+      id: "ten-k-day",
+      label: "10K Step Day",
+      detail: `Best day: ${bestDaySteps.toLocaleString()} / 10,000 steps`,
+      unlocked: bestDaySteps >= 10000,
+    },
+    {
       id: "streak-3",
       label: "3-Day Rhythm",
       detail: `${streakDays}/3 consecutive active days`,
@@ -217,6 +229,12 @@ export function computeMilestones(sessions: Session[], streakDays: number, unit:
       label: "5K Club",
       detail: `${distDisplay.toFixed(1)} / ${kmToDisplayDistance(5, unit).toFixed(1)} ${unitLbl}`,
       unlocked: totalKm >= 5,
+    },
+    {
+      id: "hundred-k-steps",
+      label: "100K Footstrikes",
+      detail: `${totalSteps.toLocaleString()} / 100,000 steps`,
+      unlocked: totalSteps >= 100000,
     },
     {
       id: "desk-marathon",

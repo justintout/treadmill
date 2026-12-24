@@ -681,3 +681,63 @@ export function buildTrainingStatusPacket(statusCode: number): DataView {
   view.setUint8(1, statusCode);
   return view;
 }
+
+export type FitshowVendorFrame =
+  | { kind: "idle" }
+  | { kind: "countdown"; remaining: number }
+  | {
+      kind: "running" | "stopping";
+      speedTenthsMph: number;
+      elapsedSeconds: number;
+      steps: number;
+    }
+  | { kind: "speedAck"; speedTenthsMph: number }
+  | { kind: "unknown"; command: number };
+
+/**
+ * Parses FITSHOW FS-BT-T4 proprietary frames from characteristic 0xFFF1.
+ * Frame format: 0x02 <cmd> <payload...> <xor(cmd..payload)> 0x03
+ */
+export function parseFitshowVendorFrame(
+  bytes: Uint8Array
+): FitshowVendorFrame | null {
+  if (bytes.length < 5 || bytes[0] !== 0x02 || bytes[bytes.length - 1] !== 0x03) {
+    return null;
+  }
+  let xor = 0;
+  for (let i = 1; i < bytes.length - 2; i++) {
+    xor ^= bytes[i];
+  }
+  if (xor !== bytes[bytes.length - 2]) {
+    return null;
+  }
+
+  const cmd = bytes[1];
+  if (cmd === 0x51) {
+    const state = bytes[2];
+    if (state === 0x00) {
+      return { kind: "idle" };
+    }
+    if (state === 0x02 && bytes.length >= 6) {
+      return { kind: "countdown", remaining: bytes[3] };
+    }
+    if ((state === 0x03 || state === 0x04) && bytes.length >= 17) {
+      const speedTenthsMph = bytes[3];
+      const elapsedSeconds = bytes[5] | (bytes[6] << 8);
+      const steps = bytes[11] | (bytes[12] << 8);
+      return {
+        kind: state === 0x03 ? "running" : "stopping",
+        speedTenthsMph,
+        elapsedSeconds,
+        steps,
+      };
+    }
+  }
+
+  if (cmd === 0x53 && bytes[2] === 0x02 && bytes.length >= 7) {
+    return { kind: "speedAck", speedTenthsMph: bytes[3] };
+  }
+
+  return { kind: "unknown", command: cmd };
+}
+

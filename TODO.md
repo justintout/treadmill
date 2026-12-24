@@ -15,5 +15,5 @@
 ## Hardware Verification (FITSHOW FS-BT-T4)
 - [x] Verified `0x2AD4` raw readout (`0.6–3.8`, step `0.1`), `0x2ADA` events, `0xFFF1` vendor frames, and `0x2AD9` speed writes on physical `FS-D45BE9`
 - [x] Auto-detected and fixed FITSHOW asymmetric mph-in-km/h speed command quirk (`0.6 → 0.7 → 0.8 → 0.9 → 1.0 → 1.5 → 1.6 → 1.7 → 1.2 mph` confirmed exact)
+- [x] Surface live footstrike step count & cadence from `0xFFF1` bytes 11–12 in telemetry, sessions, exports, and 10K daily steps insights
 - [ ] Test whether BLE remains discoverable while sleeping and whether `0xFFF2` vendor frames can wake the controller without the IR remote
-- [ ] Optional: surface live step count from `0xFFF1` bytes 11–12 in telemetry and sessions
