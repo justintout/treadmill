@@ -1,175 +1,31 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-view-mode="base" data-theme="light">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#333333" />
-    <meta name="description" content="Control and monitor your Bluetooth treadmill" />
-    <title>Treadmill Controller</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#111317" />
+    <meta name="description" content="Control and monitor your FTMS Bluetooth treadmill offline" />
+    <title>Treadmill Controller · Stride</title>
 
     <link rel="stylesheet" href="style.css" />
     <link rel="manifest" href="manifest.json" />
+    <link rel="icon" type="image/svg+xml" href="icon-192.svg" />
     <link rel="apple-touch-icon" href="icon-192.svg" />
   </head>
   <body>
-    <h1>Treadmill Controller</h1>
-
-    <div class="warn hidden" id="warn-no-blueooth">
-      Web Bluetooth isn't available. Ensure you're on Chrome (or a Chromium
-      derivative) and have the Experimental Web Platform Features enabled. See
-      note below.
+    <div id="mode-bar" role="region" aria-label="Interface mode">
+      <div class="mode-bar-inner">
+        <span class="mode-bar-label">Interface</span>
+        <div class="mode-switch" role="group" aria-label="Switch interface mode">
+          <button type="button" id="mode-base-btn" class="active">Base</button>
+          <button type="button" id="mode-app-btn">App</button>
+        </div>
+      </div>
     </div>
 
-    <aside>
-      This was tested with
-      <a
-        href="https://www.amazon.com/dp/B0CHHKC94J?psc=1&ref=ppx_yo2ov_dt_b_product_details"
-        >this specific treadmill</a
-      >. It seems to conform to the
-      <a
-        href="https://www.bluetooth.com/specifications/specs/fitness-machine-profile-1-0/"
-        >Bluetooth Fitness Machine Profile</a
-      >. Most treadmills that follow this spec work <em>in theory</em>. I make
-      no guarantees and no responsibility if <em>you</em> use this project. It
-      is a proof of concept.
-    </aside>
+    <div id="app-root"></div>
+    <div id="toast-container" aria-live="polite"></div>
 
-    <aside>
-      You must enable Chrome's
-      <a href="chrome://flags/#enable-experimental-web-platform-features"
-        >Experimental Web Platform Features</a
-      >
-      for any of this to work.
-    </aside>
-
-    <main>
-      <section id="controls">
-        <div id="controls-device">
-          <span id="connection-status" class="status-disconnected">●</span>
-          Connected to:
-          <strong><span id="controls-device-name">nothing</span></strong>
-        </div>
-        <div id="connection-message" class="hidden"></div>
-        <div id="controls-connection">
-          <button id="controls-connect" disabled>Connect</button>
-          <button id="controls-disconnect" class="hidden" disabled>
-            Disconnect
-          </button>
-          <button id="controls-cancel-reconnect" class="hidden">
-            Cancel Reconnect
-          </button>
-        </div>
-      </section>
-      <section id="data" class="hidden">
-        <aside>
-          Wake the treadmill with the remote before using these controls.
-        </aside>
-        <div id="data-controls" class="hidden">
-          <div id="current-speed-section">
-            <span class="speed-label">Current:</span>
-            <button id="speed-decrease-large" class="speed-btn speed-btn-small">-.5</button>
-            <button id="speed-decrease" class="speed-btn">-</button>
-            <span id="data-current-speed" class="speed-display">0</span>
-            <span class="speed-unit">mph</span>
-            <button id="speed-increase" class="speed-btn">+</button>
-            <button id="speed-increase-large" class="speed-btn speed-btn-small">+.5</button>
-          </div>
-          <div id="target-speed-section">
-            <span class="speed-label">Target:</span>
-            <input type="range" id="target-speed-slider" min="0.6" max="4" step="0.2" value="0.6">
-            <span id="data-target-speed" class="target-value">0.6</span>
-            <span class="speed-unit-small">mph</span>
-            <button id="target-speed-go" class="go-btn">Go</button>
-          </div>
-          <div id="workout-control">
-            <button id="control-start">Start</button>
-            <button id="control-stop" class="hidden">Stop</button>
-          </div>
-        </div>
-        <div id="data-current">
-          <div>Status: <span id="data-current-status">Idle</span></div>
-          <div>
-            Total distance:
-            <span id="data-current-distance">0</span> miles
-          </div>
-          <div>Elapsed time: <span id="data-current-time">0:00:00</span></div>
-          <div>
-            Expended energy:
-            <span id="data-current-kcal">0</span> kcal
-          </div>
-        </div>
-        <aside id="calorie-note">
-          Calorie estimate uses your weight if set in Settings, otherwise shows device estimate.
-        </aside>
-        <div id="goals-section">
-          <div class="goal-row">
-            <input type="number" id="goal-distance" min="0" step="0.1" placeholder="Goal">
-            <div class="goal-progress">
-              <span><span id="goal-distance-current">0</span> / <span id="goal-distance-target">0</span> mi</span>
-              <progress id="goal-distance-bar" value="0" max="100"></progress>
-            </div>
-          </div>
-          <div class="goal-row">
-            <input type="number" id="goal-duration" min="0" step="1" placeholder="Goal">
-            <div class="goal-progress">
-              <span><span id="goal-duration-current">0:00</span> / <span id="goal-duration-target">0:00</span></span>
-              <progress id="goal-duration-bar" value="0" max="100"></progress>
-            </div>
-          </div>
-        </div>
-      </section>
-      <section id="history">
-        <h2>
-          <button id="history-toggle" aria-expanded="false">Session History ▶</button>
-        </h2>
-        <div id="history-content" class="hidden">
-          <div id="history-actions">
-            <button id="history-refresh">Refresh</button>
-            <button id="history-delete-selected" disabled>Delete Selected</button>
-            <button id="history-export-csv">Export CSV</button>
-            <button id="history-export-json">Export JSON</button>
-          </div>
-          <div id="history-list">
-            <p id="history-empty">No sessions recorded yet.</p>
-          </div>
-          <div id="history-detail" class="hidden">
-            <button id="history-detail-close">← Back to list</button>
-            <div id="history-detail-content"></div>
-          </div>
-        </div>
-      </section>
-      <section id="summary">
-        <h2>
-          <button id="summary-toggle" aria-expanded="false">Summary Charts ▶</button>
-        </h2>
-        <div id="summary-content" class="hidden">
-          <div id="summary-period">
-            <button id="summary-weekly" class="active">Weekly</button>
-            <button id="summary-monthly">Monthly</button>
-          </div>
-          <div id="summary-stats">
-            <div>Total sessions: <strong id="summary-sessions">0</strong></div>
-            <div>Total distance: <strong id="summary-distance">0</strong> miles</div>
-            <div>Total time: <strong id="summary-time">0:00</strong></div>
-          </div>
-          <div class="chart-container" id="summary-chart"></div>
-        </div>
-      </section>
-      <section id="settings">
-        <h2>
-          <button id="settings-toggle" aria-expanded="false">Settings ▶</button>
-        </h2>
-        <div id="settings-content" class="hidden">
-          <label>
-            Body weight (lbs):
-            <input type="number" id="settings-weight" min="0" step="1" placeholder="e.g. 150">
-          </label>
-          <p id="settings-calorie-note">Weight is used for more accurate calorie calculations.</p>
-          <button id="settings-save">Save Settings</button>
-        </div>
-      </section>
-    </main>
-    <div id="toast-container"></div>
+    <script src="index.ts" type="module"></script>
   </body>
-  <script src="index.ts" type="module"></script>
 </html>

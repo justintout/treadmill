@@ -1,550 +1,689 @@
-export const GenericAccessService = 0x1800; //6144; // 0x1800
-export const DeviceNameCharacteristic = 0x2a00; //10752; // 0x2a00
+// Real Web Bluetooth FTMS transport implementation.
 
-export const FitnessMachineService = 0x1826; // 6182; // 0x1826
-export const TreadmillDataCharacteristic = 0x2acd; //10957; // 0x2acd
-export const TrainingStatusCharacteristic = 10963; // 0x2ad3
-export const FitnessMachineStatusCharacteristic = 10970; // 0x2ada
-export const FitnessMachineControlPointCharacteristic = 0x2ad9; // Control Point
-export const FitnessMachineFeatureCharacteristic = 0x2acc; // Fitness Machine Feature
+import {
+  ControlPointOpCode,
+  ControlPointResponse,
+  ControlPointResult,
+  DEFAULT_SPEED_RANGE,
+  DeviceInformationService,
+  DeviceNameCharacteristic,
+  FitnessMachineControlPointCharacteristic,
+  FitnessMachineFeatureCharacteristic,
+  FitnessMachineService,
+  FitnessMachineStatusCharacteristic,
+  FitshowVendorService,
+  GenericAccessService,
+  HardwareRevisionCharacteristic,
+  ManufacturerNameCharacteristic,
+  ModelNumberCharacteristic,
+  SoftwareRevisionCharacteristic,
+  SpeedRange,
+  SupportedSpeedRangeCharacteristic,
+  SupportedTrainingStatus,
+  TrainingStatusCharacteristic,
+  TreadmillDataCharacteristic,
+  buildPauseCommand,
+  buildRequestControlCommand,
+  buildSetSpeedCommand,
+  buildStartCommand,
+  buildStopCommand,
+  formatHex,
+  normalizeTrainingStatus,
+  parseControlPointResponse,
+  parseFitnessMachineFeature,
+  parseFitnessMachineStatus,
+  parseSupportedSpeedRange,
+  parseTrainingStatusNotification,
+  parseTreadmillNotification,
+} from "./ftms";
+import {
+  ConnectionState,
+  DeviceInfo,
+  DiagnosticLogEntry,
+  TrainingStatus,
+  TransportCallbacks,
+  TreadmillData,
+  TreadmillTransport,
+} from "./transport";
+import { formatClock, roundToIncrement } from "./units";
 
-export type BluetoothRemoteGATTNotificationEvent = {
-  target: {
-    value: DataView;
-  };
-};
+const KM_PER_MILE = 1.609344;
+const CONTROL_POINT_TIMEOUT_MS = 3500;
+const MAX_RECONNECT_ATTEMPTS = 5;
 
-export type DeviceProfile = {
-  genericAccess: {
-    service: BluetoothRemoteGATTService;
-    deviceName: BluetoothRemoteGATTCharacteristic;
-  };
-  fitnessMachine: {
-    service: BluetoothRemoteGATTService;
-    treadmillData: BluetoothRemoteGATTCharacteristic;
-    trainingStatus: BluetoothRemoteGATTCharacteristic;
-    fitnessMachineStatus: BluetoothRemoteGATTCharacteristic;
-    controlPoint?: BluetoothRemoteGATTCharacteristic;
-    feature?: BluetoothRemoteGATTCharacteristic;
-  };
-};
-
-export async function detect() {
-  return await navigator?.bluetooth?.getAvailability();
+export async function isWebBluetoothAvailable(): Promise<boolean> {
+  if (!navigator?.bluetooth) return false;
+  try {
+    return await navigator.bluetooth.getAvailability();
+  } catch {
+    return false;
+  }
 }
 
-export async function getDevice() {
-  return await navigator?.bluetooth?.requestDevice({
+export async function requestTreadmillDevice(): Promise<BluetoothDevice> {
+  if (!navigator?.bluetooth) {
+    throw new Error("Web Bluetooth is not available in this browser");
+  }
+  return await navigator.bluetooth.requestDevice({
     filters: [{ services: [FitnessMachineService] }],
-    optionalServices: [GenericAccessService],
+    optionalServices: [
+      GenericAccessService,
+      DeviceInformationService,
+      FitshowVendorService,
+    ],
   });
 }
 
-export async function connect(d: BluetoothDevice) {
-  if (!d.gatt) {
-    return Promise.reject("no gatt available");
+type DiscoveredProfile = {
+  fitnessMachine: BluetoothRemoteGATTService;
+  treadmillData: BluetoothRemoteGATTCharacteristic;
+  trainingStatus: BluetoothRemoteGATTCharacteristic;
+  fitnessMachineStatus?: BluetoothRemoteGATTCharacteristic;
+  controlPoint?: BluetoothRemoteGATTCharacteristic;
+  feature?: BluetoothRemoteGATTCharacteristic;
+  supportedSpeedRange?: BluetoothRemoteGATTCharacteristic;
+  hasVendorService: boolean;
+};
+
+export class BluetoothTreadmillTransport implements TreadmillTransport {
+  readonly isSimulated = false;
+
+  private device: BluetoothDevice;
+  private callbacks: TransportCallbacks;
+  private gatt?: BluetoothRemoteGATTServer;
+  private profile?: DiscoveredProfile;
+
+  private _connectionState: ConnectionState = "disconnected";
+  private _status: SupportedTrainingStatus = "Idle";
+  private _targetSpeedKmph = DEFAULT_SPEED_RANGE.minKmph;
+  private _speedCommandPending = false;
+  private _speedScaleMode: "metric" | "fitshow-mph-as-kmph" = "metric";
+  private _deviceInfo: DeviceInfo;
+
+  private wasConnected = false;
+  private reconnectAttempts = 0;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private hasControl = false;
+
+  // Pending control point indication resolver
+  private pendingControlWaiter?: {
+    expectedOpCode: number;
+    resolve: (res: ControlPointResponse) => void;
+    timer: ReturnType<typeof setTimeout>;
+  };
+
+  // Bound event listeners so they can be cleanly removed on disconnect/reconnect
+  private readonly handleGattDisconnected = () => this.onUnexpectedDisconnect();
+  private readonly handleTreadmillData = (e: Event) => this.onTreadmillDataEvent(e);
+  private readonly handleTrainingStatus = (e: Event) => this.onTrainingStatusEvent(e);
+  private readonly handleMachineStatus = (e: Event) => this.onMachineStatusEvent(e);
+  private readonly handleControlIndication = (e: Event) => this.onControlIndicationEvent(e);
+
+  constructor(device: BluetoothDevice, callbacks: TransportCallbacks) {
+    this.device = device;
+    this.callbacks = callbacks;
+    this._deviceInfo = {
+      name: device.name || "Unknown Treadmill",
+      hasControlPoint: false,
+      hasFitnessMachineStatus: false,
+      hasVendorService: false,
+      speedRange: { ...DEFAULT_SPEED_RANGE },
+    };
   }
-  d.addEventListener("gattserverdisconnected", () =>
-    console.error("! device disconnected")
-  );
-  return await d.gatt.connect();
-}
 
-export async function disconnect(d?: BluetoothDevice) {
-  d?.gatt?.disconnect;
-}
+  get name(): string {
+    return this._deviceInfo.name;
+  }
 
-export async function discover(
-  s: BluetoothRemoteGATTServer
-): Promise<DeviceProfile> {
-  console.log("[BT] Starting service discovery...");
-  console.log("[BT] Device:", s.device.name, "Connected:", s.connected);
+  get connectionState(): ConnectionState {
+    return this._connectionState;
+  }
 
-  // First, let's see what services are available
-  try {
-    console.log("[BT] Getting primary services...");
-    const services = await s.getPrimaryServices();
-    console.log("[BT] Available services:", services.length);
-    for (const svc of services) {
-      console.log("[BT]   Service UUID:", svc.uuid);
+  get status(): SupportedTrainingStatus {
+    return this._status;
+  }
+
+  get deviceInfo(): DeviceInfo {
+    return this._deviceInfo;
+  }
+
+  get targetSpeedKmph(): number {
+    return this._targetSpeedKmph;
+  }
+
+  get speedCommandPending(): boolean {
+    return this._speedCommandPending;
+  }
+
+  get speedScaleMode(): "metric" | "fitshow-mph-as-kmph" {
+    return this._speedScaleMode;
+  }
+
+  setSpeedScaleMode(mode: "metric" | "fitshow-mph-as-kmph"): void {
+    this._speedScaleMode = mode;
+    this.log(
+      "info",
+      "FTMS",
+      `Speed command scale mode set to ${mode === "fitshow-mph-as-kmph" ? "FITSHOW (mph value in km/h field)" : "Standard FTMS (km/h)"}`
+    );
+  }
+
+  private log(
+    direction: DiagnosticLogEntry["direction"],
+    tag: string,
+    message: string,
+    hex?: string
+  ) {
+    this.callbacks.onLog({
+      timestamp: Date.now(),
+      direction,
+      tag,
+      message,
+      hex,
+    });
+  }
+
+  private setConnectionState(state: ConnectionState, attempt?: number) {
+    this._connectionState = state;
+    this.callbacks.onConnectionState(state, attempt);
+  }
+
+  async connect(): Promise<void> {
+    this.setConnectionState("connecting");
+    this.device.removeEventListener("gattserverdisconnected", this.handleGattDisconnected);
+    this.device.addEventListener("gattserverdisconnected", this.handleGattDisconnected);
+
+    if (!this.device.gatt) {
+      this.setConnectionState("disconnected");
+      throw new Error("Device does not expose a GATT server");
+    }
+
+    try {
+      this.log("info", "BLE", `Connecting to ${this.name}...`);
+      this.gatt = await this.device.gatt.connect();
+      await this.discoverAndSubscribe(this.gatt);
+      this.wasConnected = true;
+      this.reconnectAttempts = 0;
+      this.setConnectionState("connected");
+      this.log("info", "BLE", `Connected to ${this.name}`);
+    } catch (err) {
+      this.setConnectionState("disconnected");
+      this.log("error", "BLE", `Connect failed: ${(err as Error).message}`);
+      throw err;
+    }
+  }
+
+  async disconnect(): Promise<void> {
+    this.cancelReconnectTimer();
+    this.wasConnected = false;
+    this.hasControl = false;
+    await this.detachCharacteristics();
+    this.device.removeEventListener("gattserverdisconnected", this.handleGattDisconnected);
+    if (this.device.gatt?.connected) {
+      this.device.gatt.disconnect();
+    }
+    this.setConnectionState("disconnected");
+    this.log("info", "BLE", "Disconnected by user");
+  }
+
+  cancelReconnect(): void {
+    this.cancelReconnectTimer();
+    this.wasConnected = false;
+    this.reconnectAttempts = 0;
+    this.setConnectionState("disconnected");
+    this.log("info", "BLE", "Reconnection cancelled");
+  }
+
+  private cancelReconnectTimer() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+  }
+
+  private onUnexpectedDisconnect() {
+    this.hasControl = false;
+    this.clearPendingControlWaiter();
+    if (this.wasConnected && this.reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+      this.scheduleReconnect();
+    } else {
+      this.setConnectionState("disconnected");
+      this.log("warn", "BLE", "Device disconnected");
+    }
+  }
+
+  private scheduleReconnect() {
+    this.reconnectAttempts++;
+    this.setConnectionState("reconnecting", this.reconnectAttempts);
+    const delayMs = Math.min(1000 * Math.pow(2, this.reconnectAttempts - 1), 16000);
+    this.log(
+      "warn",
+      "BLE",
+      `Connection lost; retrying (${this.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}) in ${delayMs / 1000}s`
+    );
+
+    this.reconnectTimer = setTimeout(async () => {
       try {
-        const chars = await svc.getCharacteristics();
-        for (const char of chars) {
-          console.log("[BT]     Characteristic:", char.uuid, "Properties:", {
-            read: char.properties.read,
-            write: char.properties.write,
-            notify: char.properties.notify,
-            indicate: char.properties.indicate,
-          });
+        if (!this.device.gatt) {
+          throw new Error("GATT server unavailable");
         }
+        this.gatt = await this.device.gatt.connect();
+        await this.discoverAndSubscribe(this.gatt);
+        this.reconnectAttempts = 0;
+        this.setConnectionState("connected");
+        this.log("info", "BLE", "Reconnected successfully");
+      } catch (err) {
+        this.log("error", "BLE", `Reconnect attempt failed: ${(err as Error).message}`);
+        if (this.wasConnected && this.reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+          this.scheduleReconnect();
+        } else {
+          this.wasConnected = false;
+          this.setConnectionState("disconnected");
+        }
+      }
+    }, delayMs);
+  }
+
+  private async detachCharacteristics() {
+    const p = this.profile;
+    if (!p) return;
+    p.treadmillData.removeEventListener("characteristicvaluechanged", this.handleTreadmillData);
+    p.trainingStatus.removeEventListener("characteristicvaluechanged", this.handleTrainingStatus);
+    p.fitnessMachineStatus?.removeEventListener(
+      "characteristicvaluechanged",
+      this.handleMachineStatus
+    );
+    p.controlPoint?.removeEventListener(
+      "characteristicvaluechanged",
+      this.handleControlIndication
+    );
+    try {
+      if (this.device.gatt?.connected) {
+        await Promise.allSettled([
+          p.treadmillData.stopNotifications(),
+          p.trainingStatus.stopNotifications(),
+          p.fitnessMachineStatus?.stopNotifications(),
+          p.controlPoint?.stopNotifications(),
+        ]);
+      }
+    } catch {
+      // Ignore cleanup errors when GATT already dropped
+    }
+    this.profile = undefined;
+  }
+
+  private async readOptionalString(
+    service: BluetoothRemoteGATTService,
+    uuid: number
+  ): Promise<string | undefined> {
+    try {
+      const char = await service.getCharacteristic(uuid);
+      const val = await char.readValue();
+      return new TextDecoder().decode(val).replace(/\0/g, "").trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async discoverAndSubscribe(gatt: BluetoothRemoteGATTServer) {
+    await this.detachCharacteristics();
+
+    const fitnessMachine = await gatt.getPrimaryService(FitnessMachineService);
+    const treadmillData = await fitnessMachine.getCharacteristic(TreadmillDataCharacteristic);
+    const trainingStatus = await fitnessMachine.getCharacteristic(TrainingStatusCharacteristic);
+
+    const optionalChar = async (uuid: number) => {
+      try {
+        return await fitnessMachine.getCharacteristic(uuid);
+      } catch {
+        return undefined;
+      }
+    };
+
+    const [fitnessMachineStatus, controlPoint, feature, supportedSpeedRange] = await Promise.all([
+      optionalChar(FitnessMachineStatusCharacteristic),
+      optionalChar(FitnessMachineControlPointCharacteristic),
+      optionalChar(FitnessMachineFeatureCharacteristic),
+      optionalChar(SupportedSpeedRangeCharacteristic),
+    ]);
+
+    let hasVendorService = false;
+    try {
+      await gatt.getPrimaryService(FitshowVendorService);
+      hasVendorService = true;
+      this.log("info", "BLE", "Detected FITSHOW vendor service (0xFFF0)");
+    } catch {
+      // Not present
+    }
+
+    // Optional Device Information (0x180A) & Generic Access (0x1800)
+    let name = this.device.name || "Unknown Treadmill";
+    let manufacturer: string | undefined;
+    let model: string | undefined;
+    let hardwareRevision: string | undefined;
+    let softwareRevision: string | undefined;
+
+    try {
+      const gap = await gatt.getPrimaryService(GenericAccessService);
+      const gapName = await this.readOptionalString(gap, DeviceNameCharacteristic);
+      if (gapName) name = gapName;
+    } catch {
+      // Optional
+    }
+
+    try {
+      const dis = await gatt.getPrimaryService(DeviceInformationService);
+      [manufacturer, model, hardwareRevision, softwareRevision] = await Promise.all([
+        this.readOptionalString(dis, ManufacturerNameCharacteristic),
+        this.readOptionalString(dis, ModelNumberCharacteristic),
+        this.readOptionalString(dis, HardwareRevisionCharacteristic),
+        this.readOptionalString(dis, SoftwareRevisionCharacteristic),
+      ]);
+    } catch {
+      // Optional
+    }
+
+    // Parse Supported Speed Range (0x2AD4)
+    let speedRange: SpeedRange = { ...DEFAULT_SPEED_RANGE };
+    if (supportedSpeedRange) {
+      try {
+        const raw = await supportedSpeedRange.readValue();
+        speedRange = parseSupportedSpeedRange(raw);
+        this.log(
+          "rx",
+          "0x2AD4",
+          `Supported speed range: ${speedRange.minKmph}–${speedRange.maxKmph} km/h (step ${speedRange.incrementKmph})${
+            speedRange.suspectedMphEncoded ? " [suspected mph-encoded values]" : ""
+          }`,
+          formatHex(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength))
+        );
       } catch (e) {
-        console.log("[BT]     Could not enumerate characteristics:", e);
+        this.log("warn", "0x2AD4", `Could not read speed range: ${(e as Error).message}`);
       }
     }
-  } catch (e) {
-    console.warn("[BT] Could not enumerate services:", e);
-  }
 
-  // Generic Access is optional - device name comes from device.name
-  let genericAccess: BluetoothRemoteGATTService | undefined;
-  let deviceName: BluetoothRemoteGATTCharacteristic | undefined;
-  try {
-    console.log("[BT] Looking for Generic Access Service (0x1800)...");
-    genericAccess = await s.getPrimaryService(GenericAccessService);
-    console.log("[BT] Found Generic Access Service");
-    deviceName = await genericAccess.getCharacteristic(DeviceNameCharacteristic);
-    console.log("[BT] Found Device Name Characteristic");
-  } catch (e) {
-    console.warn("[BT] Generic Access Service not available (this is OK):", e);
-  }
-
-  let fitnessMachine: BluetoothRemoteGATTService;
-  let treadmillData: BluetoothRemoteGATTCharacteristic;
-  let trainingStatus: BluetoothRemoteGATTCharacteristic;
-  let fitnessMachineStatus: BluetoothRemoteGATTCharacteristic | undefined;
-  let controlPoint: BluetoothRemoteGATTCharacteristic | undefined;
-  let feature: BluetoothRemoteGATTCharacteristic | undefined;
-
-  try {
-    console.log("[BT] Looking for Fitness Machine Service (0x1826)...");
-    fitnessMachine = await s.getPrimaryService(FitnessMachineService);
-    console.log("[BT] Found Fitness Machine Service");
-
-    // List all characteristics in the service
-    try {
-      const chars = await fitnessMachine.getCharacteristics();
-      console.log("[BT] Fitness Machine characteristics:");
-      for (const char of chars) {
-        console.log("[BT]   ", char.uuid, {
-          read: char.properties.read,
-          write: char.properties.write,
-          notify: char.properties.notify,
-          indicate: char.properties.indicate,
-        });
+    // Parse Fitness Machine Features (0x2ACC)
+    let features;
+    if (feature) {
+      try {
+        const raw = await feature.readValue();
+        features = parseFitnessMachineFeature(raw);
+        this.log(
+          "rx",
+          "0x2ACC",
+          `Features: ${features.machineFeatures.length} machine, ${features.targetFeatures.length} target`,
+          formatHex(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength))
+        );
+      } catch (e) {
+        this.log("warn", "0x2ACC", `Could not read features: ${(e as Error).message}`);
       }
-    } catch (e) {
-      console.warn("[BT] Could not list characteristics:", e);
     }
 
-    console.log("[BT] Looking for Treadmill Data (0x2acd)...");
-    treadmillData = await fitnessMachine.getCharacteristic(TreadmillDataCharacteristic);
-    console.log("[BT] Found Treadmill Data Characteristic");
-
-    console.log("[BT] Looking for Training Status (0x2ad3)...");
-    trainingStatus = await fitnessMachine.getCharacteristic(TrainingStatusCharacteristic);
-    console.log("[BT] Found Training Status Characteristic");
-
-    // Fitness Machine Status is optional
-    try {
-      console.log("[BT] Looking for Fitness Machine Status (0x2ada)...");
-      fitnessMachineStatus = await fitnessMachine.getCharacteristic(FitnessMachineStatusCharacteristic);
-      console.log("[BT] Found Fitness Machine Status Characteristic");
-    } catch {
-      console.warn("[BT] Fitness Machine Status characteristic not available");
-    }
-
-    // Control Point is optional
-    try {
-      console.log("[BT] Looking for Control Point (0x2ad9)...");
-      controlPoint = await fitnessMachine.getCharacteristic(FitnessMachineControlPointCharacteristic);
-      console.log("[BT] Found Control Point Characteristic - treadmill control available!");
-    } catch {
-      console.warn("[BT] Control Point characteristic not available - no treadmill control");
-    }
-
-    // Feature characteristic is optional
-    try {
-      console.log("[BT] Looking for Feature (0x2acc)...");
-      feature = await fitnessMachine.getCharacteristic(FitnessMachineFeatureCharacteristic);
-      console.log("[BT] Found Feature Characteristic");
-    } catch {
-      console.warn("[BT] Feature characteristic not available");
-    }
-  } catch (e) {
-    console.error("[BT] Failed to discover Fitness Machine Service:", e);
-    throw new Error("failed to discover fitness machine service and associated characteristics");
-  }
-
-  console.log("[BT] Service discovery complete!");
-  console.log("[BT] Summary:");
-  console.log("[BT]   Generic Access:", !!genericAccess);
-  console.log("[BT]   Treadmill Data:", !!treadmillData);
-  console.log("[BT]   Training Status:", !!trainingStatus);
-  console.log("[BT]   Fitness Machine Status:", !!fitnessMachineStatus);
-  console.log("[BT]   Control Point:", !!controlPoint);
-  console.log("[BT]   Feature:", !!feature);
-
-  return {
-    genericAccess: {
-      service: genericAccess!,
-      deviceName: deviceName!,
-    },
-    fitnessMachine: {
-      service: fitnessMachine,
+    this.profile = {
+      fitnessMachine,
       treadmillData,
       trainingStatus,
-      fitnessMachineStatus: fitnessMachineStatus!,
+      fitnessMachineStatus,
       controlPoint,
       feature,
-    },
-  };
-}
+      supportedSpeedRange,
+      hasVendorService,
+    };
 
-// FTMS Control Point Op Codes (FTMS 4.16.2)
-export const ControlPointOpCode = {
-  REQUEST_CONTROL: 0x00,
-  RESET: 0x01,
-  SET_TARGET_SPEED: 0x02,
-  SET_TARGET_INCLINATION: 0x03,
-  START_OR_RESUME: 0x07,
-  STOP_OR_PAUSE: 0x08,
-  RESPONSE_CODE: 0x80,
-} as const;
+    this._deviceInfo = {
+      name,
+      manufacturer,
+      model,
+      hardwareRevision,
+      softwareRevision,
+      hasControlPoint: !!controlPoint,
+      hasFitnessMachineStatus: !!fitnessMachineStatus,
+      hasVendorService,
+      features,
+      speedRange,
+    };
+    this._targetSpeedKmph = speedRange.minKmph;
+    this.callbacks.onDeviceInfo(this._deviceInfo);
 
-// FTMS Control Point Result Codes
-export const ControlPointResult = {
-  SUCCESS: 0x01,
-  OP_CODE_NOT_SUPPORTED: 0x02,
-  INVALID_PARAMETER: 0x03,
-  OPERATION_FAILED: 0x04,
-  CONTROL_NOT_PERMITTED: 0x05,
-} as const;
+    // Subscribe to notifications / indications
+    treadmillData.addEventListener("characteristicvaluechanged", this.handleTreadmillData);
+    await treadmillData.startNotifications();
 
-// Build control point commands
-export function buildRequestControlCommand(): Uint8Array {
-  return new Uint8Array([ControlPointOpCode.REQUEST_CONTROL]);
-}
+    trainingStatus.addEventListener("characteristicvaluechanged", this.handleTrainingStatus);
+    await trainingStatus.startNotifications();
 
-export function buildStartCommand(): Uint8Array {
-  return new Uint8Array([ControlPointOpCode.START_OR_RESUME]);
-}
-
-export function buildStopCommand(): Uint8Array {
-  // 0x01 = Stop, 0x02 = Pause
-  return new Uint8Array([ControlPointOpCode.STOP_OR_PAUSE, 0x01]);
-}
-
-export function buildPauseCommand(): Uint8Array {
-  return new Uint8Array([ControlPointOpCode.STOP_OR_PAUSE, 0x02]);
-}
-
-export function buildSetSpeedCommand(speedKmph: number): Uint8Array {
-  // FTMS spec: Target Speed is UINT16 in km/h with 0.01 resolution
-  // Value = speed * 100 (e.g., 3.5 km/h = 350)
-  const value = Math.round(speedKmph * 100);
-  console.log("[BT] buildSetSpeedCommand:", { speedKmph: speedKmph.toFixed(2), value, hex: '0x' + value.toString(16).padStart(4, '0') });
-  return new Uint8Array([
-    ControlPointOpCode.SET_TARGET_SPEED,
-    value & 0xff,        // LSB
-    (value >> 8) & 0xff, // MSB
-  ]);
-}
-
-export function parseControlPointResponse(
-  data: DataView
-): { opCode: number; requestOpCode: number; result: number } {
-  return {
-    opCode: data.getUint8(0),
-    requestOpCode: data.getUint8(1),
-    result: data.getUint8(2),
-  };
-}
-
-//https://btprodspecificationrefs.blob.core.windows.net/gatt-specification-supplement/GATT_Specification_Supplement.pdf 3.234
-
-// Field length, if present, in octets
-const TreadmillNotificationFieldLength = {
-  FLAGS: 2,
-  INSTANTANEOUS_SPEED: 2, // uint16, 1/100 of km/h
-  AVERAGE_SPEED: 2, // uint16, 1/100 of km/h
-  TOTAL_DISTANCE: 3, // uint24, m
-  INCLINATION: 2, // sint16, 1/10 of 1%, if 0x7FFF "Data Not Available"
-  RAMP_ANGLE_SETTING: 2, // sint16, 1/10 of 1deg, if 0x7FFF "Data Not Available"
-  POSITIVE_ELEVATION_GAIN: 2, // sint16, 1/10 of 1m
-  NEGATIVE_ELEVATION_GAIN: 2, // sint16, 1/10 of 1m
-  INSTANTANEOUS_PACE: 2, // uint16, s, time per 500m
-  AVERAGE_PACE: 2, // uint16, s, time per 500m
-  TOTAL_ENERGY: 2, // uint16, kcal (resolution 1), if 0xFFFF "Data Not Available"
-  ENERGY_PER_HOUR: 2, // uint16, kcal (resolution 1), if 0xFFFF "Data Not Available"
-  ENERGY_PER_MINUTE: 1, // uint8, kcal (resolution 1), if 0xFF "Data Not Available"
-  HEART_RATE: 1, // uint8, bpm
-  METABOLIC_EQUIVALENT: 1, // uint8
-  ELAPSED_TIME: 2, // uint16, s
-  REMAINING_TIME: 2, // uint16, s
-  FORCE_ON_BELT: 2, // sint16, newton, if 0x7FFF "Data Not Available"
-  POWER_OUTPUT: 2, // sint16, watt, if 0x7FFF "Data Not Available"
-};
-
-type TreadmillNotificationFlags = {
-  instantaneousSpeed: boolean; // if false, "more data" - NOT SUPPORTED :)
-  averageSpeed: boolean;
-  totalDistance: boolean;
-  inclinationAndRampAngle: boolean;
-  elevationGain: boolean;
-  instantaneousPace: boolean;
-  averagePace: boolean;
-  expendedEnergy: boolean;
-  heartRate: boolean;
-  metabolicEquivalent: boolean;
-  elapsedTime: boolean;
-  remainingTime: boolean;
-  forceOnBeltAndPowerOutput: boolean;
-};
-
-// TODO: zeros or nulls/undefined for fields not present?
-export type TreadmillNotificationData = {
-  instantaneousSpeed: number;
-  averageSpeed: number;
-  totalDistance: number;
-  inclination: number;
-  rampAngleSetting: number;
-  positiveElevationGain: number;
-  negativeElevationGain: number;
-  instantaneousPace: number;
-  averagePace: number;
-  totalEnergy: number;
-  energyPerHour: number;
-  energyPerMinute: number;
-  heartRate: number;
-  metabolicEquivalent: number;
-  elapsedTime: number;
-  remainingTime: number;
-  forceOnBelt: number;
-  powerOutput: number;
-};
-
-function parseTreadmillNotificationFlags(
-  v: number
-): TreadmillNotificationFlags {
-  return {
-    instantaneousSpeed: (v & (1 << 0)) != 1,
-    averageSpeed: (v & (1 << 1)) != 0,
-    totalDistance: (v & (1 << 2)) != 0,
-    inclinationAndRampAngle: (v & (1 << 3)) != 0,
-    elevationGain: (v & (1 << 4)) != 0,
-    instantaneousPace: (v & (1 << 5)) != 0,
-    averagePace: (v & (1 << 6)) != 0,
-    expendedEnergy: (v & (1 << 7)) != 0,
-    heartRate: (v & (1 << 8)) != 0,
-    metabolicEquivalent: (v & (1 << 9)) != 0,
-    elapsedTime: (v & (1 << 10)) != 0,
-    remainingTime: (v & (1 << 11)) != 0,
-    forceOnBeltAndPowerOutput: (v & (1 << 12)) != 0,
-  };
-}
-
-// https://medium.com/decathlondigital/take-control-of-your-fitness-machines-6588439aeeda
-export function parseTreadmillNotification(
-  v: DataView
-): TreadmillNotificationData {
-  let pos = 0;
-
-  const flags = parseTreadmillNotificationFlags(v.getUint16(pos, true));
-  pos += TreadmillNotificationFieldLength.FLAGS;
-  if (!flags.instantaneousSpeed) {
-    throw new Error("multi-packet notifications not supported");
-  }
-  let instantaneousSpeed = v.getUint16(pos, true) / 100;
-  pos += TreadmillNotificationFieldLength.INSTANTANEOUS_SPEED;
-
-  let averageSpeed = 0;
-  if (flags.averageSpeed) {
-    averageSpeed = v.getUint16(pos, true) / 100;
-    pos += TreadmillNotificationFieldLength.AVERAGE_SPEED;
-  }
-
-  let totalDistance = 0;
-  if (flags.totalDistance) {
-    totalDistance = v.getUint16(pos, true) + (v.getUint8(pos + 2) << 16);
-    pos += TreadmillNotificationFieldLength.TOTAL_DISTANCE;
-  }
-
-  let inclination = 0;
-  let rampAngleSetting = 0;
-  if (flags.inclinationAndRampAngle) {
-    inclination = v.getInt16(pos, true);
-    pos += TreadmillNotificationFieldLength.INCLINATION;
-    rampAngleSetting = v.getInt16(pos, true);
-    pos += TreadmillNotificationFieldLength.RAMP_ANGLE_SETTING;
-  }
-
-  let positiveElevationGain = 0;
-  let negativeElevationGain = 0;
-  if (flags.elevationGain) {
-    positiveElevationGain = v.getUint16(pos, true);
-    pos += TreadmillNotificationFieldLength.POSITIVE_ELEVATION_GAIN;
-    negativeElevationGain = v.getUint16(pos, true);
-    pos += TreadmillNotificationFieldLength.NEGATIVE_ELEVATION_GAIN;
-  }
-
-  let instantaneousPace = 0;
-  if (flags.instantaneousPace) {
-    instantaneousPace = v.getUint16(pos, true);
-    pos += TreadmillNotificationFieldLength.INSTANTANEOUS_PACE;
-  }
-
-  let averagePace = 0;
-  if (flags.averagePace) {
-    averagePace = v.getUint16(pos, true);
-    pos += TreadmillNotificationFieldLength.AVERAGE_PACE;
-  }
-
-  let totalEnergy = 0;
-  let energyPerHour = 0;
-  let energyPerMinute = 0;
-  if (flags.expendedEnergy) {
-    totalEnergy = v.getUint16(pos, true);
-    pos += TreadmillNotificationFieldLength.TOTAL_ENERGY;
-    energyPerHour = v.getUint16(pos, true);
-    pos += TreadmillNotificationFieldLength.ENERGY_PER_HOUR;
-    energyPerMinute = v.getUint8(pos);
-    pos += TreadmillNotificationFieldLength.ENERGY_PER_MINUTE;
-  }
-
-  let heartRate = 0;
-  if (flags.heartRate) {
-    heartRate = v.getUint8(pos);
-    pos += TreadmillNotificationFieldLength.HEART_RATE;
-  }
-
-  let metabolicEquivalent = 0;
-  if (flags.metabolicEquivalent) {
-    metabolicEquivalent = v.getUint8(pos);
-    pos += TreadmillNotificationFieldLength.METABOLIC_EQUIVALENT;
-  }
-
-  let elapsedTime = 0;
-  if (flags.elapsedTime) {
-    elapsedTime = v.getUint16(pos, true);
-    pos += TreadmillNotificationFieldLength.ELAPSED_TIME;
-  }
-
-  let remainingTime = 0;
-  if (flags.remainingTime) {
-    remainingTime = v.getUint16(pos, true);
-    pos += TreadmillNotificationFieldLength.REMAINING_TIME;
-  }
-
-  let forceOnBelt = 0;
-  let powerOutput = 0;
-  if (flags.forceOnBeltAndPowerOutput) {
-    forceOnBelt = v.getInt16(pos, true);
-    pos += TreadmillNotificationFieldLength.FORCE_ON_BELT;
-    powerOutput = v.getInt16(pos, true);
-    pos += TreadmillNotificationFieldLength.POWER_OUTPUT;
-  }
-
-  return {
-    instantaneousSpeed,
-    averageSpeed,
-    totalDistance,
-    inclination,
-    rampAngleSetting,
-    positiveElevationGain,
-    negativeElevationGain,
-    instantaneousPace,
-    averagePace,
-    totalEnergy,
-    energyPerHour,
-    energyPerMinute,
-    heartRate,
-    metabolicEquivalent,
-    elapsedTime,
-    remainingTime,
-    forceOnBelt,
-    powerOutput,
-  };
-}
-
-// Training Status - FTMS 4.10
-type TrainingStatusNotificationFlags = {
-  statusString: boolean;
-  extendedString: boolean; // note: long-read not supported
-};
-
-export type TrainingStatusNotificationData = {
-  status: number;
-  statusString: string;
-  stringFromStatus: string;
-};
-
-const TrainingStatusNotificationFieldLength = {
-  FLAGS: 1,
-  TRAINING_STATUS: 1,
-};
-
-// FTMS 4.10.1.2
-function trainingStatusFieldState(v: number) {
-  switch (v) {
-    case 0x00:
-      return "Other";
-    case 0x01:
-      return "Idle";
-    case 0x02:
-      return "Warming Up";
-    case 0x03:
-      return "Low Intensity Interval";
-    case 0x04:
-      return "High Intensity Interval";
-    case 0x05:
-      return "Recovery Interval";
-    case 0x06:
-      return "Isometric";
-    case 0x07:
-      return "Heart Rate Control";
-    case 0x08:
-      return "Fitness Test";
-    case 0x09:
-      return "Speed Outside of Control Region - Low (increase speed to return to controllable region)";
-    case 0x0a:
-      return "Speed outside of Control Region - High (decrease speed to return to controllable region)";
-    case 0x0b:
-      return "Cool Down";
-    case 0x0c:
-      return "Watt Control";
-    case 0x0d:
-      return "Manual Mode (Quick Start)";
-    case 0x0e:
-      return "Pre-Workout";
-    case 0x0f:
-      return "Post-Workout";
-    default:
-      return "Reserved for Future Use";
-  }
-}
-
-function parseTrainingStatusNotificationFlags(
-  v: number
-): TrainingStatusNotificationFlags {
-  return {
-    statusString: (v & (1 << 0)) != 1,
-    extendedString: (v & (1 << 1)) != 0,
-  };
-}
-
-export function parseTrainingStatusNotification(
-  v: DataView
-): TrainingStatusNotificationData {
-  let pos = 0;
-  const flags = parseTrainingStatusNotificationFlags(v.getUint8(pos));
-  pos += TrainingStatusNotificationFieldLength.FLAGS;
-  const status = v.getUint8(pos);
-  const stringFromStatus = trainingStatusFieldState(status);
-  pos += TrainingStatusNotificationFieldLength.TRAINING_STATUS;
-  let statusString = "";
-  if (flags.statusString) {
-    if (flags.extendedString) {
-      console.warn(
-        "training status notification received with extended string. long-read not supported. reading only current notification."
+    if (fitnessMachineStatus) {
+      fitnessMachineStatus.addEventListener(
+        "characteristicvaluechanged",
+        this.handleMachineStatus
       );
+      await fitnessMachineStatus.startNotifications();
+      this.log("info", "0x2ADA", "Subscribed to Fitness Machine Status");
     }
-    const d = new TextDecoder();
-    statusString = d.decode(new DataView(v.buffer, v.byteOffset + pos));
+
+    if (controlPoint && (controlPoint.properties.indicate || controlPoint.properties.notify)) {
+      controlPoint.addEventListener(
+        "characteristicvaluechanged",
+        this.handleControlIndication
+      );
+      await controlPoint.startNotifications();
+      this.log("info", "0x2AD9", "Subscribed to Control Point indications");
+    }
+
+    // Read initial training status
+    try {
+      const initialRaw = await trainingStatus.readValue();
+      this.processTrainingStatusView(initialRaw);
+    } catch (e) {
+      this.log("warn", "0x2AD3", `Initial status read skipped: ${(e as Error).message}`);
+    }
   }
 
-  return {
-    status,
-    statusString,
-    stringFromStatus,
-  };
+  private onTreadmillDataEvent(e: Event) {
+    const target = e.target as BluetoothRemoteGATTCharacteristic;
+    const view = target.value;
+    if (!view) return;
+    try {
+      const parsed = parseTreadmillNotification(view);
+      const data: TreadmillData = {
+        timestamp: Date.now(),
+        speed: parsed.instantaneousSpeed,
+        distance: parsed.totalDistance / 1000,
+        elapsedTime: parsed.elapsedTime,
+        formattedTime: formatClock(parsed.elapsedTime),
+        kcal: parsed.totalEnergy,
+        heartRate: parsed.heartRate || undefined,
+        inclination: parsed.inclination || undefined,
+      };
+      this.callbacks.onData(data);
+    } catch (err) {
+      this.log("error", "0x2ACD", `Failed to parse data: ${(err as Error).message}`);
+    }
+  }
+
+  private onTrainingStatusEvent(e: Event) {
+    const target = e.target as BluetoothRemoteGATTCharacteristic;
+    if (!target.value) return;
+    this.processTrainingStatusView(target.value);
+  }
+
+  private processTrainingStatusView(view: DataView) {
+    try {
+      const parsed = parseTrainingStatusNotification(view);
+      const normalized = normalizeTrainingStatus(parsed.status, parsed.stringFromStatus);
+      this._status = normalized;
+      const status: TrainingStatus = {
+        timestamp: Date.now(),
+        status: parsed.status,
+        stringFromStatus: normalized,
+        rawString: parsed.stringFromStatus,
+      };
+      this.log(
+        "rx",
+        "0x2AD3",
+        `Training status: ${parsed.stringFromStatus}${
+          normalized !== parsed.stringFromStatus ? ` (mapped -> ${normalized})` : ""
+        }`,
+        formatHex(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
+      );
+      this.callbacks.onTrainingStatus(status);
+    } catch (err) {
+      this.log("error", "0x2AD3", `Failed to parse status: ${(err as Error).message}`);
+    }
+  }
+
+  private onMachineStatusEvent(e: Event) {
+    const target = e.target as BluetoothRemoteGATTCharacteristic;
+    const view = target.value;
+    if (!view) return;
+    try {
+      const evt = parseFitnessMachineStatus(view);
+      if (evt.opCode === 0xff) {
+        this.hasControl = false;
+      }
+      if (evt.targetSpeedKmph !== undefined) {
+        this._targetSpeedKmph = evt.targetSpeedKmph;
+      }
+      this.log(
+        "rx",
+        "0x2ADA",
+        evt.name,
+        formatHex(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
+      );
+      this.callbacks.onMachineStatus(evt);
+    } catch (err) {
+      this.log("error", "0x2ADA", `Failed to parse machine status: ${(err as Error).message}`);
+    }
+  }
+
+  private onControlIndicationEvent(e: Event) {
+    const target = e.target as BluetoothRemoteGATTCharacteristic;
+    const view = target.value;
+    if (!view) return;
+    try {
+      const response = parseControlPointResponse(view);
+      this.log(
+        "rx",
+        "0x2AD9",
+        `Response to 0x${response.requestOpCode.toString(16).padStart(2, "0")}: ${response.resultName}`,
+        formatHex(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
+      );
+      this.callbacks.onControlResponse(response);
+
+      if (
+        this.pendingControlWaiter &&
+        this.pendingControlWaiter.expectedOpCode === response.requestOpCode
+      ) {
+        const waiter = this.pendingControlWaiter;
+        this.pendingControlWaiter = undefined;
+        clearTimeout(waiter.timer);
+        waiter.resolve(response);
+      }
+    } catch (err) {
+      this.log("error", "0x2AD9", `Invalid control response: ${(err as Error).message}`);
+    }
+  }
+
+  private clearPendingControlWaiter() {
+    if (this.pendingControlWaiter) {
+      clearTimeout(this.pendingControlWaiter.timer);
+      this.pendingControlWaiter = undefined;
+    }
+  }
+
+  private async writeControlPoint(
+    command: Uint8Array<ArrayBuffer>,
+    awaitIndication = true
+  ): Promise<boolean> {
+    const cp = this.profile?.controlPoint;
+    if (!cp) {
+      this.log("warn", "0x2AD9", "Control Point characteristic not available");
+      return false;
+    }
+
+    const opCode = command[0];
+    this.log("tx", "0x2AD9", `Write op 0x${opCode.toString(16).padStart(2, "0")}`, formatHex(command));
+
+    let responsePromise: Promise<ControlPointResponse | null> = Promise.resolve(null);
+    if (awaitIndication && (cp.properties.indicate || cp.properties.notify)) {
+      this.clearPendingControlWaiter();
+      responsePromise = new Promise<ControlPointResponse | null>((resolve) => {
+        const timer = setTimeout(() => {
+          if (this.pendingControlWaiter?.expectedOpCode === opCode) {
+            this.pendingControlWaiter = undefined;
+          }
+          resolve(null);
+        }, CONTROL_POINT_TIMEOUT_MS);
+        this.pendingControlWaiter = { expectedOpCode: opCode, resolve, timer };
+      });
+    }
+
+    try {
+      if (cp.properties.write) {
+        await cp.writeValueWithResponse(command);
+      } else if (cp.properties.writeWithoutResponse) {
+        await cp.writeValueWithoutResponse(command);
+      } else {
+        await cp.writeValue(command);
+      }
+    } catch (err) {
+      this.clearPendingControlWaiter();
+      this.log("error", "0x2AD9", `Write failed: ${(err as Error).message}`);
+      return false;
+    }
+
+    const resp = await responsePromise;
+    if (resp) {
+      return resp.result === ControlPointResult.SUCCESS;
+    }
+    // If the device did not send an indication within timeout, treat GATT write ack as best-effort success
+    return true;
+  }
+
+  private async ensureControl(): Promise<boolean> {
+    if (this.hasControl) return true;
+    const ok = await this.writeControlPoint(buildRequestControlCommand());
+    if (ok) this.hasControl = true;
+    return ok;
+  }
+
+  async start(): Promise<boolean> {
+    if (!(await this.ensureControl())) return false;
+    const ok = await this.writeControlPoint(buildStartCommand());
+    return ok;
+  }
+
+  async stop(): Promise<boolean> {
+    if (!(await this.ensureControl())) return false;
+    return this.writeControlPoint(buildStopCommand());
+  }
+
+  async pause(): Promise<boolean> {
+    if (!(await this.ensureControl())) return false;
+    return this.writeControlPoint(buildPauseCommand());
+  }
+
+  async setSpeed(speedKmph: number): Promise<boolean> {
+    if (this._speedCommandPending) return false;
+    const range = this._deviceInfo.speedRange;
+    const clamped = Math.max(range.minKmph, Math.min(range.maxKmph, speedKmph));
+    const snapped = Math.round(roundToIncrement(clamped, range.incrementKmph) * 100) / 100;
+
+    // Optional FITSHOW diagnostic quirk mode: divide km/h by 1.609344 if controller expects mph digits in km/h field
+    const wireValueKmph =
+      this._speedScaleMode === "fitshow-mph-as-kmph" ? snapped / KM_PER_MILE : snapped;
+
+    this._speedCommandPending = true;
+    try {
+      if (!(await this.ensureControl())) return false;
+      this._targetSpeedKmph = snapped;
+      return await this.writeControlPoint(buildSetSpeedCommand(wireValueKmph));
+    } finally {
+      this._speedCommandPending = false;
+    }
+  }
+
+  async sendRawControlPoint(command: Uint8Array<ArrayBuffer>): Promise<boolean> {
+    return this.writeControlPoint(command);
+  }
 }

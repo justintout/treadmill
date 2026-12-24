@@ -1,73 +1,82 @@
-const CACHE_NAME = "treadmill-v1";
-const ASSETS = [
-  "/",
-  "/index.html",
-  "/index.css",
-  "/index.js",
-];
+// Offline-capable Service Worker compatible with Parcel hashed bundles and GitHub Pages subpaths.
 
-// Install event - cache assets
+const CACHE_NAME = "treadmill-v2";
+
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(ASSETS);
+      // Cache the app shell relative to the service worker's registration scope
+      const scopeUrl = new URL("./", self.location.href).href;
+      return cache.addAll([scopeUrl]);
     })
   );
   self.skipWaiting();
 });
 
-// Activate event - clean old caches
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((cacheNames) => {
-      return Promise.all(
-        cacheNames
-          .filter((name) => name !== CACHE_NAME)
-          .map((name) => caches.delete(name))
-      );
-    })
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
+        )
+      )
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
-// Fetch event - serve from cache, fallback to network
 self.addEventListener("fetch", (event) => {
-  // Skip non-GET requests
-  if (event.request.method !== "GET") return;
+  const req = event.request;
+  if (req.method !== "GET") return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
 
-  // Skip chrome-extension and other non-http requests
-  if (!event.request.url.startsWith("http")) return;
+  // Navigation requests: network-first, falling back to cached shell when offline
+  if (req.mode === "navigate") {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(req, copy));
+          }
+          return res;
+        })
+        .catch(async () => {
+          const cached = await caches.match(req);
+          if (cached) return cached;
+          const scopeUrl = new URL("./", self.location.href).href;
+          return (
+            (await caches.match(scopeUrl)) ||
+            new Response("Offline", { status: 503, statusText: "Offline" })
+          );
+        })
+    );
+    return;
+  }
 
+  // Static assets (Parcel hashed JS/CSS/workers/SVGs): cache-first with background refresh
   event.respondWith(
-    caches.match(event.request).then((cachedResponse) => {
-      if (cachedResponse) {
-        // Return cached response and update cache in background
-        event.waitUntil(
-          fetch(event.request).then((response) => {
-            if (response.ok) {
-              caches.open(CACHE_NAME).then((cache) => {
-                cache.put(event.request, response);
-              });
-            }
-          }).catch(() => {})
-        );
-        return cachedResponse;
+    caches.match(req).then((cached) => {
+      const networkFetch = fetch(req)
+        .then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() => null);
+
+      if (cached) {
+        event.waitUntil(networkFetch);
+        return cached;
       }
 
-      // Not in cache, fetch from network
-      return fetch(event.request).then((response) => {
-        // Cache successful responses
-        if (response.ok) {
-          const responseClone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, responseClone);
-          });
-        }
-        return response;
-      }).catch(() => {
-        // Network failed and not in cache
-        return new Response("Offline", { status: 503, statusText: "Service Unavailable" });
-      });
+      return networkFetch.then(
+        (res) => res || new Response("Offline", { status: 503, statusText: "Offline" })
+      );
     })
   );
 });

@@ -6,21 +6,22 @@
   "scripts": {
     "start": "parcel",
     "build": "parcel build --public-url ./",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts"
   },
   "keywords": [],
   "author": "Justin Tout",
   "license": "MIT",
   "devDependencies": {
-    "@parcel/packager-raw-url": "^2.11.0",
-    "@parcel/transformer-webmanifest": "^2.11.0",
-    "@types/web-bluetooth": "^0.0.20",
+    "@parcel/packager-raw-url": "^2.16.4",
+    "@parcel/transformer-webmanifest": "^2.16.4",
+    "@types/web-bluetooth": "^0.0.22",
     "buffer": "^6.0.3",
-    "parcel": "^2.11.0",
-    "typescript": "^5.3.3"
+    "parcel": "^2.16.4",
+    "typescript": "^5.9.3"
   },
   "dependencies": {
-    "dexie": "^3.2.5",
-    "echarts": "^6.0.0"
+    "dexie": "^4.4.7",
+    "echarts": "^6.1.0"
   }
 }
