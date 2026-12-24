@@ -68,10 +68,13 @@ describe("FTMS binary protocol", () => {
     view.setUint16(2, 380, true);
     view.setUint16(4, 10, true);
     const range = parseSupportedSpeedRange(view);
-    assert.equal(range.minKmph, 0.6);
-    assert.equal(range.maxKmph, 3.8);
-    assert.equal(range.incrementKmph, 0.1);
+    assert.equal(range.rawMinKmph, 0.6);
+    assert.equal(range.rawMaxKmph, 3.8);
+    assert.equal(range.rawIncrementKmph, 0.1);
     assert.equal(range.suspectedMphEncoded, true);
+    // Converted to true km/h (0.6 mph -> ~0.966 km/h, 3.8 mph -> ~6.116 km/h)
+    assert.ok(Math.abs(range.minKmph - 0.6 * 1.609344) < 0.002);
+    assert.ok(Math.abs(range.maxKmph - 3.8 * 1.609344) < 0.002);
   });
 
   it("encodes SET_TARGET_SPEED (0x02) in 0.01 km/h little-endian", () => {

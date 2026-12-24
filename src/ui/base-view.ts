@@ -39,7 +39,7 @@ export class BaseView {
   private summaryChart = new ManagedChart();
   private lastUnitSystem: UnitSystem | null = null;
   private lastSessionsKey = "";
-  private sliderDragging = false;
+  private sliderDirty = false;
   private mounted = false;
 
   constructor(root: HTMLElement, controller: AppController) {
@@ -212,7 +212,11 @@ export class BaseView {
             </div>
             <div class="base-raw-cmd">
               <input type="text" id="base-raw-hex" placeholder="Raw 0x2AD9 hex e.g. 02 96 00" />
-              <button id="base-raw-send">Send Hex</button>
+              <button id="base-raw-send">Send 0x2AD9</button>
+            </div>
+            <div class="base-raw-cmd">
+              <input type="text" id="base-vendor-hex" placeholder="Raw 0xFFF2 vendor hex e.g. 02 51 51 03" />
+              <button id="base-vendor-send">Send 0xFFF2</button>
             </div>
             <pre id="base-diag-log" class="base-diag-log">No wire events yet.</pre>
           </div>
@@ -351,17 +355,12 @@ export class BaseView {
     this.q("#base-inc-lg").addEventListener("click", () => step(0.5));
 
     const slider = this.q<HTMLInputElement>("#base-target-slider");
-    slider.addEventListener("pointerdown", () => {
-      this.sliderDragging = true;
-    });
-    slider.addEventListener("pointerup", () => {
-      this.sliderDragging = false;
-    });
     slider.addEventListener("input", () => {
+      this.sliderDirty = true;
       this.q("#base-target-val").textContent = Number(slider.value).toFixed(1);
     });
     this.q("#base-target-go").addEventListener("click", () => {
-      this.sliderDragging = false;
+      this.sliderDirty = false;
       const unit = this.controller.getState().settings.unitSystem;
       const kmph = displaySpeedToKmph(Number(slider.value), unit);
       void this.controller.setSpeedKmph(kmph);
@@ -408,6 +407,10 @@ export class BaseView {
     this.q("#base-raw-send").addEventListener("click", () => {
       const input = this.q<HTMLInputElement>("#base-raw-hex");
       void this.controller.sendRawHex(input.value);
+    });
+    this.q("#base-vendor-send").addEventListener("click", () => {
+      const input = this.q<HTMLInputElement>("#base-vendor-hex");
+      void this.controller.sendRawVendorHex(input.value);
     });
 
     // History
@@ -555,7 +558,10 @@ export class BaseView {
     slider.min = minDisp.toFixed(1);
     slider.max = maxDisp.toFixed(1);
     slider.step = "0.1";
-    if (!this.sliderDragging) {
+    if (unitChanged) {
+      this.sliderDirty = false;
+    }
+    if (!this.sliderDirty) {
       const tgtDisp = kmphToDisplaySpeed(state.live.targetSpeedKmph, unit);
       slider.value = Math.max(minDisp, Math.min(maxDisp, tgtDisp)).toFixed(1);
       this.q("#base-target-val").textContent = Number(slider.value).toFixed(1);

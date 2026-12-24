@@ -1,3 +1,4 @@
 .parcel-cache
+.tmp
 dist
 node_modules

@@ -96,4 +96,5 @@ export interface TreadmillTransport {
   pause(): Promise<boolean>;
   setSpeed(speedKmph: number): Promise<boolean>;
   sendRawControlPoint(command: Uint8Array<ArrayBuffer>): Promise<boolean>;
+  sendRawVendor(command: Uint8Array<ArrayBuffer>): Promise<boolean>;
 }

@@ -387,4 +387,9 @@ export class SimulatedTreadmillTransport implements TreadmillTransport {
     this.emitControlResponse(op, ControlPointResult.SUCCESS);
     return true;
   }
+
+  async sendRawVendor(command: Uint8Array<ArrayBuffer>): Promise<boolean> {
+    this.log("tx", "0xFFF2", `Sim vendor write (${command.length}B)`, formatHex(command));
+    return true;
+  }
 }

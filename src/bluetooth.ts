@@ -11,7 +11,9 @@ import {
   FitnessMachineFeatureCharacteristic,
   FitnessMachineService,
   FitnessMachineStatusCharacteristic,
+  FitshowNotifyCharacteristic,
   FitshowVendorService,
+  FitshowWriteCharacteristic,
   GenericAccessService,
   HardwareRevisionCharacteristic,
   ManufacturerNameCharacteristic,
@@ -82,6 +84,8 @@ type DiscoveredProfile = {
   controlPoint?: BluetoothRemoteGATTCharacteristic;
   feature?: BluetoothRemoteGATTCharacteristic;
   supportedSpeedRange?: BluetoothRemoteGATTCharacteristic;
+  vendorNotify?: BluetoothRemoteGATTCharacteristic;
+  vendorWrite?: BluetoothRemoteGATTCharacteristic;
   hasVendorService: boolean;
 };
 
@@ -118,6 +122,10 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
   private readonly handleTrainingStatus = (e: Event) => this.onTrainingStatusEvent(e);
   private readonly handleMachineStatus = (e: Event) => this.onMachineStatusEvent(e);
   private readonly handleControlIndication = (e: Event) => this.onControlIndicationEvent(e);
+  private readonly handleVendorNotify = (e: Event) => this.onVendorNotifyEvent(e);
+  private lastLoggedSpeed = -1;
+  private dataPacketCount = 0;
+  private lastVendorHex = "";
 
   constructor(device: BluetoothDevice, callbacks: TransportCallbacks) {
     this.device = device;
@@ -297,6 +305,10 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
       "characteristicvaluechanged",
       this.handleControlIndication
     );
+    p.vendorNotify?.removeEventListener(
+      "characteristicvaluechanged",
+      this.handleVendorNotify
+    );
     try {
       if (this.device.gatt?.connected) {
         await Promise.allSettled([
@@ -304,6 +316,7 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
           p.trainingStatus.stopNotifications(),
           p.fitnessMachineStatus?.stopNotifications(),
           p.controlPoint?.stopNotifications(),
+          p.vendorNotify?.stopNotifications(),
         ]);
       }
     } catch {
@@ -348,10 +361,26 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
     ]);
 
     let hasVendorService = false;
+    let vendorNotify: BluetoothRemoteGATTCharacteristic | undefined;
+    let vendorWrite: BluetoothRemoteGATTCharacteristic | undefined;
     try {
-      await gatt.getPrimaryService(FitshowVendorService);
+      const vendorSvc = await gatt.getPrimaryService(FitshowVendorService);
       hasVendorService = true;
-      this.log("info", "BLE", "Detected FITSHOW vendor service (0xFFF0)");
+      try {
+        vendorNotify = await vendorSvc.getCharacteristic(FitshowNotifyCharacteristic);
+      } catch {
+        // Optional
+      }
+      try {
+        vendorWrite = await vendorSvc.getCharacteristic(FitshowWriteCharacteristic);
+      } catch {
+        // Optional
+      }
+      this.log(
+        "info",
+        "0xFFF0",
+        `Detected FITSHOW vendor service (0xFFF1=${!!vendorNotify}, 0xFFF2=${!!vendorWrite})`
+      );
     } catch {
       // Not present
     }
@@ -389,11 +418,14 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
       try {
         const raw = await supportedSpeedRange.readValue();
         speedRange = parseSupportedSpeedRange(raw);
+        if (speedRange.suspectedMphEncoded) {
+          this._speedScaleMode = "fitshow-mph-as-kmph";
+        }
         this.log(
           "rx",
           "0x2AD4",
-          `Supported speed range: ${speedRange.minKmph}–${speedRange.maxKmph} km/h (step ${speedRange.incrementKmph})${
-            speedRange.suspectedMphEncoded ? " [suspected mph-encoded values]" : ""
+          `Supported speed range: ${speedRange.minKmph.toFixed(2)}–${speedRange.maxKmph.toFixed(2)} km/h (raw ${speedRange.rawMinKmph}–${speedRange.rawMaxKmph}, step ${speedRange.rawIncrementKmph})${
+            speedRange.suspectedMphEncoded ? " [auto-enabled FITSHOW mph-in-km/h mode]" : ""
           }`,
           formatHex(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength))
         );
@@ -427,6 +459,8 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
       controlPoint,
       feature,
       supportedSpeedRange,
+      vendorNotify,
+      vendorWrite,
       hasVendorService,
     };
 
@@ -470,6 +504,16 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
       this.log("info", "0x2AD9", "Subscribed to Control Point indications");
     }
 
+    if (vendorNotify && (vendorNotify.properties.notify || vendorNotify.properties.indicate)) {
+      try {
+        vendorNotify.addEventListener("characteristicvaluechanged", this.handleVendorNotify);
+        await vendorNotify.startNotifications();
+        this.log("info", "0xFFF1", "Subscribed to FITSHOW vendor notifications");
+      } catch (e) {
+        this.log("warn", "0xFFF1", `Could not subscribe to 0xFFF1: ${(e as Error).message}`);
+      }
+    }
+
     // Read initial training status
     try {
       const initialRaw = await trainingStatus.readValue();
@@ -485,6 +529,20 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
     if (!view) return;
     try {
       const parsed = parseTreadmillNotification(view);
+      this.dataPacketCount++;
+      if (
+        this.dataPacketCount <= 3 ||
+        parsed.instantaneousSpeed !== this.lastLoggedSpeed ||
+        this.dataPacketCount % 10 === 0
+      ) {
+        this.lastLoggedSpeed = parsed.instantaneousSpeed;
+        this.log(
+          "rx",
+          "0x2ACD",
+          `pkt#${this.dataPacketCount} speed=${parsed.instantaneousSpeed.toFixed(2)}km/h dist=${parsed.totalDistance}m time=${parsed.elapsedTime}s kcal=${parsed.totalEnergy}`,
+          formatHex(new Uint8Array(view.buffer, view.byteOffset, view.byteLength))
+        );
+      }
       const data: TreadmillData = {
         timestamp: Date.now(),
         speed: parsed.instantaneousSpeed,
@@ -584,6 +642,17 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
     }
   }
 
+  private onVendorNotifyEvent(e: Event) {
+    const target = e.target as BluetoothRemoteGATTCharacteristic;
+    const view = target.value;
+    if (!view) return;
+    const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    const hex = formatHex(bytes);
+    if (hex === this.lastVendorHex) return;
+    this.lastVendorHex = hex;
+    this.log("rx", "0xFFF1", `Vendor frame (${bytes.length}B)`, hex);
+  }
+
   private clearPendingControlWaiter() {
     if (this.pendingControlWaiter) {
       clearTimeout(this.pendingControlWaiter.timer);
@@ -666,18 +735,37 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
   async setSpeed(speedKmph: number): Promise<boolean> {
     if (this._speedCommandPending) return false;
     const range = this._deviceInfo.speedRange;
-    const clamped = Math.max(range.minKmph, Math.min(range.maxKmph, speedKmph));
-    const snapped = Math.round(roundToIncrement(clamped, range.incrementKmph) * 100) / 100;
 
-    // Optional FITSHOW diagnostic quirk mode: divide km/h by 1.609344 if controller expects mph digits in km/h field
-    const wireValueKmph =
-      this._speedScaleMode === "fitshow-mph-as-kmph" ? snapped / KM_PER_MILE : snapped;
+    let snappedKmph: number;
+    let wireValue: number;
+
+    if (this._speedScaleMode === "fitshow-mph-as-kmph") {
+      // FITSHOW FS-BT-T4 expects mph digits in 0x2AD9 (e.g. 70 = 0.7 mph) with 0.1 mph step
+      const rawMin = range.rawMinKmph ?? 0.6;
+      const rawMax = range.rawMaxKmph ?? 3.8;
+      const rawStep = range.rawIncrementKmph ?? 0.1;
+      const reqMph = speedKmph / KM_PER_MILE;
+      const clampedMph = Math.max(rawMin, Math.min(rawMax, reqMph));
+      const snappedMph = Math.round(roundToIncrement(clampedMph, rawStep) * 100) / 100;
+      wireValue = snappedMph;
+      snappedKmph = Math.round(snappedMph * KM_PER_MILE * 1000) / 1000;
+    } else {
+      const clamped = Math.max(range.minKmph, Math.min(range.maxKmph, speedKmph));
+      snappedKmph = Math.round(roundToIncrement(clamped, range.incrementKmph) * 100) / 100;
+      wireValue = snappedKmph;
+    }
+
+    this.log(
+      "info",
+      "SPEED",
+      `req=${speedKmph.toFixed(3)}km/h -> target=${snappedKmph.toFixed(2)}km/h (${(snappedKmph / KM_PER_MILE).toFixed(2)}mph) wire=${wireValue.toFixed(2)} (${this._speedScaleMode})`
+    );
 
     this._speedCommandPending = true;
     try {
       if (!(await this.ensureControl())) return false;
-      this._targetSpeedKmph = snapped;
-      return await this.writeControlPoint(buildSetSpeedCommand(wireValueKmph));
+      this._targetSpeedKmph = snappedKmph;
+      return await this.writeControlPoint(buildSetSpeedCommand(wireValue));
     } finally {
       this._speedCommandPending = false;
     }
@@ -685,5 +773,25 @@ export class BluetoothTreadmillTransport implements TreadmillTransport {
 
   async sendRawControlPoint(command: Uint8Array<ArrayBuffer>): Promise<boolean> {
     return this.writeControlPoint(command);
+  }
+
+  async sendRawVendor(command: Uint8Array<ArrayBuffer>): Promise<boolean> {
+    const vw = this.profile?.vendorWrite;
+    if (!vw) {
+      this.log("warn", "0xFFF2", "FITSHOW vendor write characteristic (0xFFF2) not available");
+      return false;
+    }
+    this.log("tx", "0xFFF2", `Write vendor (${command.length}B)`, formatHex(command));
+    try {
+      if (vw.properties.writeWithoutResponse) {
+        await vw.writeValueWithoutResponse(command);
+      } else {
+        await vw.writeValueWithResponse(command);
+      }
+      return true;
+    } catch (err) {
+      this.log("error", "0xFFF2", `Vendor write failed: ${(err as Error).message}`);
+      return false;
+    }
   }
 }

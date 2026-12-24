@@ -115,6 +115,7 @@ export class AppController {
   private lastData: TreadmillData | null = null;
   private lastCaloriesSource: "calculated" | "device" = "device";
   private sessionFinalized = false;
+  private lastSpeedCommandAtMs = 0;
 
   // Program runner tracking
   private selectedProgram: WorkoutProgram | null = null;
@@ -172,6 +173,19 @@ export class AppController {
       logs.splice(0, logs.length - MAX_LOGS);
     }
     this.patch({ logs });
+
+    // Forward diagnostic stream to local dev log collector when running on localhost
+    if (
+      typeof window !== "undefined" &&
+      (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
+    ) {
+      fetch("http://127.0.0.1:4174/log", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(entry),
+        keepalive: true,
+      }).catch(() => {});
+    }
   }
 
   private postToWorker(msg: StorageWorkerMessage) {
@@ -249,6 +263,7 @@ export class AppController {
       onDeviceInfo: (info) =>
         this.patch({
           deviceInfo: info,
+          speedScaleMode: this.transport?.speedScaleMode ?? this.state.speedScaleMode,
           live: {
             ...this.state.live,
             targetSpeedKmph: info.speedRange.minKmph,
@@ -380,6 +395,9 @@ export class AppController {
     this.patch({ speedCommandPending: true });
     try {
       const ok = await this.transport.setSpeed(speedKmph);
+      if (ok) {
+        this.lastSpeedCommandAtMs = Date.now();
+      }
       this.patch({
         live: {
           ...this.state.live,
@@ -394,10 +412,19 @@ export class AppController {
 
   async adjustSpeedKmph(deltaKmph: number): Promise<boolean> {
     if (!this.transport) return false;
+    // Use recent commanded target during rapid +/- taps (faster than 500ms 0x2ACD cadence),
+    // otherwise use live belt speed so physical remote changes are respected.
+    const recentlyCommanded = Date.now() - this.lastSpeedCommandAtMs < 1200;
     const baseSpeed =
-      this.state.live.speedKmph > 0
-        ? this.state.live.speedKmph
-        : this.transport.targetSpeedKmph;
+      recentlyCommanded || this.state.live.speedKmph <= 0
+        ? this.transport.targetSpeedKmph
+        : this.state.live.speedKmph;
+    this.appendLog({
+      timestamp: Date.now(),
+      direction: "info",
+      tag: "UI",
+      message: `adjustSpeed delta=${deltaKmph.toFixed(3)}km/h base=${baseSpeed.toFixed(2)}km/h -> ${(baseSpeed + deltaKmph).toFixed(2)}km/h (unit=${this.state.settings.unitSystem})`,
+    });
     return await this.setSpeedKmph(baseSpeed + deltaKmph);
   }
 
@@ -409,6 +436,20 @@ export class AppController {
     try {
       const bytes = parseHexInput(hexInput);
       return await this.transport.sendRawControlPoint(bytes);
+    } catch (err) {
+      this.alerts.toast((err as Error).message, "error");
+      return false;
+    }
+  }
+
+  async sendRawVendorHex(hexInput: string): Promise<boolean> {
+    if (!this.transport) {
+      this.alerts.toast("Connect a treadmill first", "warning");
+      return false;
+    }
+    try {
+      const bytes = parseHexInput(hexInput);
+      return await this.transport.sendRawVendor(bytes);
     } catch (err) {
       this.alerts.toast((err as Error).message, "error");
       return false;

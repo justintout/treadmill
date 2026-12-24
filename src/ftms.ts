@@ -277,17 +277,19 @@ export function parseSupportedSpeedRange(data: DataView): SpeedRange {
   const rawMax = data.getUint16(2, true) / 100;
   const rawInc = data.getUint16(4, true) / 100;
 
-  // FITSHOW FS-BT-T4 quirk: reports mph numbers (0.6..3.8, step 0.1) inside the km/h field
+  // FITSHOW FS-BT-T4 quirk: 0x2AD4 reports mph digits (0.60..3.80, step 0.10) inside the km/h field,
+  // and 0x2AD9 SET_TARGET_SPEED also expects mph digits while 0x2ACD streams true km/h.
   const suspectedMphEncoded = rawMin > 0 && rawMin <= 0.7 && rawMax > 1.5 && rawMax <= 4.0;
+  const scale = suspectedMphEncoded ? 1.609344 : 1;
 
-  const minKmph = rawMin > 0 ? rawMin : DEFAULT_SPEED_RANGE.minKmph;
-  const maxKmph = rawMax > minKmph ? rawMax : DEFAULT_SPEED_RANGE.maxKmph;
-  const incrementKmph = rawInc > 0 ? rawInc : DEFAULT_SPEED_RANGE.incrementKmph;
+  const minKmph = rawMin > 0 ? rawMin * scale : DEFAULT_SPEED_RANGE.minKmph;
+  const maxKmph = rawMax > rawMin ? rawMax * scale : DEFAULT_SPEED_RANGE.maxKmph;
+  const incrementKmph = rawInc > 0 ? rawInc * scale : DEFAULT_SPEED_RANGE.incrementKmph;
 
   return {
-    minKmph: Math.round(minKmph * 100) / 100,
-    maxKmph: Math.round(maxKmph * 100) / 100,
-    incrementKmph: Math.round(incrementKmph * 100) / 100,
+    minKmph: Math.round(minKmph * 1000) / 1000,
+    maxKmph: Math.round(maxKmph * 1000) / 1000,
+    incrementKmph: Math.round(incrementKmph * 1000) / 1000,
     rawMinKmph: rawMin,
     rawMaxKmph: rawMax,
     rawIncrementKmph: rawInc,
